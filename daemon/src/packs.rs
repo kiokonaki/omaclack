@@ -137,6 +137,22 @@ pub fn key_pan(code: u16) -> f32 {
 
 const PAN_DEPTH: f32 = 0.35;
 
+/// Stabilized / accent keys that pull from the optional Frankenswitch accent pack.
+/// Backspace, Tab, Enter, L/R Shift, Space, CapsLock, Numpad Enter.
+pub fn is_stabilized(code: u16) -> bool {
+    matches!(code, 14 | 15 | 28 | 42 | 54 | 57 | 58 | 96)
+}
+
+/// Coarse spatial zone for the panel's kinetic key cluster. Never leaks keycodes.
+pub fn key_zone(code: u16) -> &'static str {
+    if code >= super::KEY_MAX_KEYBOARD { return "mouse"; }
+    if code == 57 { return "space"; }
+    if matches!(code, 28 | 96) { return "enter"; }
+    if matches!(code, 1 | 14 | 15 | 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126) { return "mod"; }
+    let p = key_pan(code);
+    if p < -0.25 { "left" } else if p > 0.25 { "right" } else { "mid" }
+}
+
 impl Pack {
     /// Reads pack.json for the optional `keys` map and `pan` flag, then builds
     /// the press SampleSet and, from `up/`, the release one (present only if

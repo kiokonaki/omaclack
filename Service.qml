@@ -3,14 +3,13 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Services.Pipewire
+import "ServiceHelpers.js" as H
 
-// Omaclack service: owns the omaclackd helper and the user's settings. Lives for
-// the shell's lifetime (manifest keepLoaded: true). The bar widget and panel
-// only read these properties and call the set* functions.
+// Omaclack service: owns the omaclackd helper, persisted v3 settings, live DSP
+// sculpt controls, favorites/rotation, and app/theme pack bindings.
 Item {
   id: root
 
-  // Injected by omarchy-shell.
   property var shell: null
   property var manifest: null
 
@@ -18,45 +17,102 @@ Item {
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "")
   readonly property string home: Quickshell.env("HOME")
   readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")
+  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omaclack"
   readonly property string socketPath: runtimeDir + "/ctl.sock"
   readonly property string configPath: configHome + "/omarchy/omaclack.json"
   readonly property string userPacksDir: configHome + "/omarchy/omaclack/packs"
+  readonly property string themeNamePath: stateHome + "/omarchy/current/theme.name"
 
   // ---- user state (persisted) ----
   property bool enabled: true
-  property int volume: 70            // keyboard
+  property int volume: 70
   property int mouseVolume: 70
   property string currentPack: "mx-blue"
+  property string accentPack: ""
   property bool mouseEnabled: true
   property string mousePack: "logitech"
-  property bool velocity: true       // louder when typing fast
-  property var denylist: []          // lower-cased Wayland app ids
-  property bool muteInMeetings: true // mute while any app records the microphone
+  property bool scrollEnabled: true
+  property bool velocity: true
+  property bool humanize: true
+  property bool upstroke: true
+  property int upstrokeGain: 32
+  property int tone: -8
+  property string space: "desk"
+  property var favorites: ["eg-purple", "topre", "nk-cream", "model-m"]
+  property string rotateMode: "off"
+  property double lastRotatedAt: 0
+  property var appPacks: ({})
+  property var themePacks: ({})
+  property var denylist: []
+  property bool muteInMeetings: true
   property bool quietHours: false
   property string quietFrom: "22:00"
   property string quietTo: "07:00"
-  property int quietPercent: 40      // volume scale inside quiet hours
+  property int quietPercent: 40
 
-  // ---- daemon state (live) ----
-  property var packs: []             // [{id, name, credit, source, user}]
+  // ---- live state ----
+  property var packs: []
   property var mousePacks: []
   property bool connected: false
-  property bool inputDenied: false   // daemon could not open /dev/input (not in `input` group)
+  property bool inputDenied: false
+  property string backendName: ""
+  property string currentTheme: ""
+  property string loadedPack: ""
+  property int statsWpm: 0
+  property int statsKpm: 0
+  property int statsTotal: 0
+  property var statsRhythm: []
+  property bool startupRotationDone: false
 
-  function metaFor(list, id) {
-    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]
-    return null
-  }
-  readonly property var currentPackMeta: metaFor(packs, currentPack)
+  function metaFor(list, id) { return H.metaFor(list, id) }
+  readonly property string activePackId: loadedPack || currentPack
+  readonly property var currentPackMeta: H.metaFor(packs, activePackId)
+  readonly property var accentPackMeta: accentPack ? H.metaFor(packs, accentPack) : null
 
-  // Focused app, for the ignore list.
   readonly property var activeToplevel: ToplevelManager.activeToplevel
   readonly property string activeApp: activeToplevel && activeToplevel.appId ? String(activeToplevel.appId).toLowerCase() : ""
   readonly property bool suppressed: activeApp !== "" && denylist.indexOf(activeApp) >= 0
+  readonly property string activeAppBoundPack: activeApp !== "" && appPacks[activeApp] ? String(appPacks[activeApp]) : ""
+  readonly property string currentThemeBoundPack: currentTheme !== "" && themePacks[currentTheme] ? String(themePacks[currentTheme]) : ""
 
-  // Microphone in use: any PipeWire capture stream (an app recording), e.g. a call.
-  // Track only capture streams, not every node in the graph.
+  onActiveAppChanged: applyActiveAppPack()
+
+  function applyActiveAppPack() {
+    if (!connected || !configLoaded) return
+    var target = activeAppBoundPack || currentPack
+    if (target && target !== loadedPack) {
+      loadedPack = target
+      send({ cmd: "load", pack: target })
+    }
+  }
+
+  FileView {
+    id: themeFile
+    path: root.themeNamePath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.onThemeObserved(text(), false)
+    onFileChanged: reload()
+  }
+
+  function onThemeObserved(raw, fromHook) {
+    var slug = String(raw || "").trim().toLowerCase()
+    if (!slug) return
+    var changed = slug !== currentTheme
+    currentTheme = slug
+    if ((changed || fromHook) && configLoaded && themePacks[slug]) {
+      var target = String(themePacks[slug])
+      if (target && target !== currentPack) {
+        currentPack = target
+        loadedPack = target
+        send({ cmd: "load", pack: target })
+        save()
+      }
+    }
+  }
+
+  // Microphone capture stream detection.
   readonly property var captureNodes: {
     var n = Pipewire.nodes.values, out = []
     for (var i = 0; i < n.length; i++) {
@@ -67,11 +123,9 @@ Item {
   PwObjectTracker { objects: root.captureNodes }
   property bool micInUse: false
   function scanMic() {
-    var nodes = root.captureNodes
-    var found = false
+    var nodes = root.captureNodes, found = false
     for (var i = 0; i < nodes.length && !found; i++) {
       var n = nodes[i]
-      // Stream/Input/Audio = an app capturing (Quickshell: a stream that is not a sink).
       if (n && n.audio && String(n.name || "").indexOf("omaclack") < 0) found = true
     }
     micInUse = found
@@ -84,29 +138,40 @@ Item {
   Timer { interval: 5000; running: root.muteInMeetings; repeat: true; triggeredOnStart: true; onTriggered: root.scanMic() }
   readonly property bool meetingMuted: muteInMeetings && micInUse
 
-  // Quiet hours: minute timer flips this; volumes are scaled on the way to the daemon.
+  // Quiet hours.
   property bool inQuietHours: false
-  function minutes(t) {
-    var m = /^(\d{1,2}):(\d{2})$/.exec(String(t || ""))
-    return m ? Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2])) : -1
-  }
-  function computeQuiet() {
-    if (!quietHours) return false
-    var a = minutes(quietFrom), b = minutes(quietTo)
-    if (a < 0 || b < 0 || a === b) return false
-    var d = new Date(), now = d.getHours() * 60 + d.getMinutes()
-    return a < b ? (now >= a && now < b) : (now >= a || now < b)
-  }
-  Timer { interval: 30000; running: root.quietHours; repeat: true; triggeredOnStart: true; onTriggered: root.inQuietHours = root.computeQuiet() }
-  onQuietHoursChanged: inQuietHours = computeQuiet()
-  onQuietFromChanged: inQuietHours = computeQuiet()
-  onQuietToChanged: inQuietHours = computeQuiet()
+  Timer { interval: 30000; running: root.quietHours; repeat: true; triggeredOnStart: true; onTriggered: root.inQuietHours = H.computeQuiet(root.quietHours, root.quietFrom, root.quietTo) }
+  onQuietHoursChanged: inQuietHours = H.computeQuiet(quietHours, quietFrom, quietTo)
+  onQuietFromChanged: inQuietHours = H.computeQuiet(quietHours, quietFrom, quietTo)
+  onQuietToChanged: inQuietHours = H.computeQuiet(quietHours, quietFrom, quietTo)
   readonly property real volumeScale: inQuietHours ? quietPercent / 100 : 1
   onVolumeScaleChanged: pushVolumes()
   onQuietPercentChanged: if (inQuietHours) pushVolumes()
 
   readonly property bool effectiveMuted: !enabled || suppressed || meetingMuted
   onEffectiveMutedChanged: send({ cmd: "mute", toggle: effectiveMuted })
+
+  Timer {
+    interval: 300000
+    running: root.configLoaded && (root.rotateMode === "hourly" || root.rotateMode === "daily")
+    repeat: true
+    onTriggered: root.maybeRotate(false)
+  }
+
+  function maybeRotate(isStartup) {
+    if (!configLoaded || !connected || packs.length < 2 || rotateMode === "off") return
+    var now = Date.now(), due = false
+    if (rotateMode === "session") due = isStartup && !startupRotationDone
+    else if (rotateMode === "hourly") due = (now - lastRotatedAt) >= 3600000
+    else if (rotateMode === "daily") due = H.dayStamp(now) !== H.dayStamp(lastRotatedAt)
+    if (isStartup) startupRotationDone = true
+    if (!due) return
+    var pool = H.rotationPool(packs, favorites)
+    var choices = pool.filter(function(id) { return id !== currentPack })
+    if (!choices.length) return
+    lastRotatedAt = now
+    setPack(choices[Math.floor(Math.random() * choices.length)])
+  }
 
   // ---- public API ----
   function setEnabled(v) { enabled = !!v; save() }
@@ -128,208 +193,234 @@ Item {
   function setPack(name) {
     if (!name) return
     currentPack = String(name)
+    loadedPack = currentPack
     send({ cmd: "load", pack: currentPack })
+    var m = H.metaFor(packs, currentPack)
+    packSwitched(m ? m.name : currentPack)
     save()
   }
-  function setMousePack(name) {
-    if (!name) return
-    mousePack = String(name)
-    send({ cmd: "mousepack", pack: mousePack })
-    save()
-  }
+  function setAccentPack(name) { accentPack = String(name || ""); send({ cmd: "accentpack", pack: accentPack }); save() }
+  function setMousePack(name) { if (!name) return; mousePack = String(name); send({ cmd: "mousepack", pack: mousePack }); save() }
   function setMouseEnabled(v) { mouseEnabled = !!v; send({ cmd: "mouse", value: mouseEnabled }); save() }
+  function setScrollEnabled(v) { scrollEnabled = !!v; send({ cmd: "scroll", value: scrollEnabled }); save() }
   function setVelocity(v) { velocity = !!v; send({ cmd: "velocity", value: velocity }); save() }
+  function setHumanize(v) { humanize = !!v; send({ cmd: "humanize", value: humanize }); save() }
+  function setUpstroke(v) { upstroke = !!v; send({ cmd: "upstroke", value: upstroke, gain: upstrokeGain }); save() }
+  function setUpstrokeGain(v) {
+    upstrokeGain = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))
+    send({ cmd: "upstroke", value: upstroke, gain: upstrokeGain })
+    save()
+  }
+  function setTone(v) {
+    tone = Math.max(-100, Math.min(100, Math.round(Number(v) || 0)))
+    send({ cmd: "tone", value: tone })
+    save()
+  }
+  function setSpace(sp) {
+    var s = String(sp || "dry").toLowerCase()
+    if (s !== "dry" && s !== "desk" && s !== "studio") return
+    space = s; send({ cmd: "space", value: space }); save()
+  }
+  function setRotateMode(mode) {
+    var m = String(mode || "off")
+    if (m !== "off" && m !== "session" && m !== "hourly" && m !== "daily") return
+    rotateMode = m
+    if (m !== "off" && !lastRotatedAt) lastRotatedAt = Date.now()
+    save()
+  }
+
+  function isFavorite(id) { return favorites.indexOf(id) >= 0 }
+  function toggleFavorite(id) {
+    if (!id) return
+    var next = favorites.slice(), idx = next.indexOf(id)
+    if (idx >= 0) next.splice(idx, 1); else next.push(id)
+    favorites = next; save()
+  }
+  function cyclePack(step) {
+    var pool = H.rotationPool(packs, favorites)
+    if (!pool.length) return
+    var cur = pool.indexOf(activePackId)
+    setPack(pool[((cur < 0 ? 0 : cur) + (step || 1) + pool.length) % pool.length])
+    miniAudition()
+  }
+  function shufflePack() {
+    var choices = H.rotationPool(packs, favorites).filter(function(id) { return id !== activePackId })
+    if (!choices.length) return
+    setPack(choices[Math.floor(Math.random() * choices.length)])
+    audition()
+  }
+
+  function bindAppPack(appId, packId) {
+    var app = String(appId || "").trim().toLowerCase()
+    if (!app || !packId) return
+    var next = Object.assign({}, appPacks); next[app] = String(packId)
+    appPacks = next; applyActiveAppPack(); save()
+  }
+  function unbindAppPack(appId) {
+    var app = String(appId || "").trim().toLowerCase()
+    if (!app || !appPacks[app]) return
+    var next = Object.assign({}, appPacks); delete next[app]
+    appPacks = next; applyActiveAppPack(); save()
+  }
+  function toggleMuteApp(appId) {
+    var app = String(appId || "").trim().toLowerCase()
+    if (!app) return
+    var next = denylist.slice(), idx = next.indexOf(app)
+    if (idx >= 0) next.splice(idx, 1); else next.push(app)
+    denylist = next; save()
+  }
+  function bindThemePack(slug, packId) {
+    var th = String(slug || "").trim().toLowerCase()
+    if (!th || !packId) return
+    var next = Object.assign({}, themePacks); next[th] = String(packId)
+    themePacks = next; save()
+  }
+  function unbindThemePack(slug) {
+    var th = String(slug || "").trim().toLowerCase()
+    if (!th || !themePacks[th]) return
+    var next = Object.assign({}, themePacks); delete next[th]
+    themePacks = next; save()
+  }
+
   function setMuteInMeetings(v) { muteInMeetings = !!v; save() }
   function setQuietHours(v) { quietHours = !!v; save() }
   function setQuietRange(from, to) {
-    if (minutes(from) >= 0) quietFrom = String(from)
-    if (minutes(to) >= 0) quietTo = String(to)
+    if (H.minutes(from) >= 0) quietFrom = String(from)
+    if (H.minutes(to) >= 0) quietTo = String(to)
     save()
   }
   function setQuietPercent(v) { quietPercent = Math.max(0, Math.min(100, Math.round(Number(v) || 0))); save() }
   function setDenylistText(text) {
-    denylist = String(text || "").split(",").map(function(s) { return s.trim().toLowerCase() })
-      .filter(function(s) { return s !== "" })
+    denylist = String(text || "").split(",").map(function(s) { return s.trim().toLowerCase() }).filter(function(s) { return s !== "" })
     save()
   }
   function denylistText() { return denylist.join(", ") }
-  function preview(key) { send({ cmd: "play", key: key === undefined ? 30 : key }); keyPressed() }
-  // Cheap re-list: status re-scans the pack directories. Unlike refreshPacks()
-  // it leaves the samples the daemon already decoded alone.
+
+  function preview(key) {
+    var k = key === undefined ? 30 : key
+    send({ cmd: "play", key: k })
+    keyPressed(H.zoneForKey(k), 0.9)
+  }
+  function previewUpstroke(key) {
+    var k = key === undefined ? 30 : key
+    send({ cmd: "play", key: k, down: true })
+    keyPressed(H.zoneForKey(k), 0.85)
+    upstrokePreviewTimer.keyCode = k
+    upstrokePreviewTimer.restart()
+  }
+  Timer { id: upstrokePreviewTimer; property int keyCode: 30; interval: 70; onTriggered: root.send({ cmd: "play", key: keyCode, down: false }) }
+
   function pollPacks() { send({ cmd: "status" }) }
+  function pollStats() { if (connected) send({ cmd: "stats" }) }
   function refreshPacks() {
     send({ cmd: "status" })
-    // Force the daemon to drop cached samples so a replaced pack on disk is heard.
-    if (currentPack) send({ cmd: "load", pack: currentPack })
+    if (activePackId) send({ cmd: "load", pack: activePackId })
+    if (accentPack) send({ cmd: "accentpack", pack: accentPack })
     if (mousePack) send({ cmd: "mousepack", pack: mousePack })
   }
 
-  // Audition: a few keys typed with a human rhythm say more about a pack than
-  // one press. Keycodes spell "typing", then space.
-  readonly property var auditionKeys: [20, 21, 25, 23, 49, 34, 57]
-  readonly property var auditionGaps: [0, 95, 80, 120, 70, 105, 140]
+  readonly property var fullAuditionKeys: [30, 34, 38, 20, 57, 28]
+  readonly property var fullAuditionGaps: [0, 88, 76, 108, 95, 130]
+  readonly property var quickAuditionKeys: [30, 34, 57]
+  readonly property var quickAuditionGaps: [0, 75, 95]
+  property var activeAuditionKeys: fullAuditionKeys
+  property var activeAuditionGaps: fullAuditionGaps
   property int auditionStep: 0
   Timer {
     id: auditionTimer
     onTriggered: {
-      root.preview(root.auditionKeys[root.auditionStep])
+      root.preview(root.activeAuditionKeys[root.auditionStep])
       root.auditionStep++
-      if (root.auditionStep < root.auditionKeys.length) { interval = root.auditionGaps[root.auditionStep]; start() }
+      if (root.auditionStep < root.activeAuditionKeys.length) { interval = root.activeAuditionGaps[root.auditionStep]; start() }
     }
   }
-  function audition() { auditionStep = 0; auditionTimer.interval = 1; auditionTimer.restart() }
+  function audition() { activeAuditionKeys = fullAuditionKeys; activeAuditionGaps = fullAuditionGaps; auditionStep = 0; auditionTimer.interval = 1; auditionTimer.restart() }
+  function miniAudition() { activeAuditionKeys = quickAuditionKeys; activeAuditionGaps = quickAuditionGaps; auditionStep = 0; auditionTimer.interval = 1; auditionTimer.restart() }
 
-  // Every press the daemon sounds (latency only, never the key), for the panel's live keycap.
-  signal keyPressed()
+  signal keyPressed(string zone, real energy)
+  signal packSwitched(string packName)
 
   // ---- persistence ----
   property bool configLoaded: false
-
   FileView {
     id: configFile
     path: root.configPath
     printErrors: false
     atomicWrites: true
-    onLoaded: root.applyConfig(text())
-    onLoadFailed: { root.configLoaded = true; root.save() }
+    onLoaded: { H.applyConfigJson(root, text()); root.configLoaded = true; root.inQuietHours = H.computeQuiet(root.quietHours, root.quietFrom, root.quietTo); root.pushState() }
+    onLoadFailed: { root.configLoaded = true; root.save(); root.pushState() }
   }
-
-  function applyConfig(text) {
-    try {
-      var c = JSON.parse(text)
-      if (typeof c.enabled === "boolean") enabled = c.enabled
-      if (typeof c.volume === "number") volume = Math.max(0, Math.min(100, Math.round(c.volume)))
-      if (typeof c.mouseVolume === "number") mouseVolume = Math.max(0, Math.min(100, Math.round(c.mouseVolume)))
-      if (typeof c.pack === "string" && c.pack) currentPack = c.pack
-      if (typeof c.mouse === "boolean") mouseEnabled = c.mouse
-      if (typeof c.mousePack === "string" && c.mousePack) mousePack = c.mousePack
-      if (typeof c.velocity === "boolean") velocity = c.velocity
-      if (typeof c.muteInMeetings === "boolean") muteInMeetings = c.muteInMeetings
-      if (typeof c.quietHours === "boolean") quietHours = c.quietHours
-      if (typeof c.quietFrom === "string") quietFrom = c.quietFrom
-      if (typeof c.quietTo === "string") quietTo = c.quietTo
-      if (typeof c.quietPercent === "number") quietPercent = Math.max(0, Math.min(100, Math.round(c.quietPercent)))
-      if (Array.isArray(c.denylist)) denylist = c.denylist.map(function(s) { return String(s).toLowerCase() })
-    } catch (e) { /* corrupt file: keep defaults, overwrite on next save */ }
-    configLoaded = true
-    inQuietHours = computeQuiet()
-    pushState()
-  }
-
-  // Debounce disk writes: sliders fire setVolume on every tick.
   Timer { id: saveDebounce; interval: 250; onTriggered: root.flushSave() }
   function save() { if (!configLoaded) return; saveDebounce.restart() }
-  function flushSave() {
-    if (!configLoaded) return
-    saveDebounce.stop()
-    configFile.setText(JSON.stringify({
-      version: 2, enabled: enabled, volume: volume, pack: currentPack, mouse: mouseEnabled,
-      mousePack: mousePack, mouseVolume: mouseVolume, velocity: velocity,
-      muteInMeetings: muteInMeetings, quietHours: quietHours, quietFrom: quietFrom,
-      quietTo: quietTo, quietPercent: quietPercent, denylist: denylist
-    }, null, 2) + "\n")
-  }
+  function flushSave() { if (!configLoaded) return; saveDebounce.stop(); configFile.setText(H.serializeConfig(root)) }
 
   // ---- daemon process ----
-  // The daemon's stdin/stdout pipe pair is the control channel: JSON lines in,
-  // replies and events out. The pipe exists exactly as long as the process
-  // does, and closing it (shell exit) tells the daemon to quit. bin/omaclackd
-  // also binds $XDG_RUNTIME_DIR/omaclack/ctl.sock for the CLI, tests and hooks.
   Process {
     id: daemon
     command: [root.pluginDir + "bin/omaclackd", "--socket=" + root.socketPath]
     stdinEnabled: true
     running: true
-    stdout: SplitParser {
-      splitMarker: "\n"
-      onRead: function(line) { root.handleLine(line) }
-    }
-    // Crashed or killed: reconnect after a pause; `hello` then resyncs everything.
-    onExited: function(code, status) {
-      root.connected = false
-      restartTimer.interval = code === 2 ? 1500 : 2000
-      restartTimer.restart()
-    }
+    stdout: SplitParser { splitMarker: "\n"; onRead: function(line) { root.handleLine(line) } }
+    onExited: function(code, status) { root.connected = false; restartTimer.interval = code === 2 ? 1500 : 2000; restartTimer.restart() }
   }
+  Timer { id: restartTimer; interval: 2000; onTriggered: daemon.running = true }
 
-  Timer {
-    id: restartTimer
-    interval: 2000
-    onTriggered: daemon.running = true
-  }
+  function send(obj) { if (!daemon.running) return; try { daemon.write(JSON.stringify(obj) + "\n") } catch (e) { } }
 
-  function send(obj) {
-    if (!daemon.running) return
-    try { daemon.write(JSON.stringify(obj) + "\n") } catch (e) { }
-  }
-
-  // Full resync after (re)connect or config load. The daemon keeps no config of its own.
   function pushState() {
     if (!connected || !configLoaded) return
-    send({ cmd: "load", pack: currentPack })
+    var initialPack = activeAppBoundPack || currentPack
+    loadedPack = initialPack
+    send({ cmd: "load", pack: initialPack })
+    send({ cmd: "accentpack", pack: accentPack })
     send({ cmd: "mousepack", pack: mousePack })
     pushVolumes()
     send({ cmd: "mouse", value: mouseEnabled })
+    send({ cmd: "scroll", value: scrollEnabled })
     send({ cmd: "velocity", value: velocity })
+    send({ cmd: "humanize", value: humanize })
+    send({ cmd: "upstroke", value: upstroke, gain: upstrokeGain })
+    send({ cmd: "tone", value: tone })
+    send({ cmd: "space", value: space })
     send({ cmd: "mute", toggle: effectiveMuted })
     send({ cmd: "status" })
+    maybeRotate(true)
   }
 
   function handleLine(line) {
     var msg
     try { msg = JSON.parse(line) } catch (e) { return }
     if (!msg) return
-    if (msg.evt === "key") { keyPressed(); return }
-    if (msg.evt === "theme") return
+    if (msg.evt === "key") { keyPressed(typeof msg.zone === "string" ? msg.zone : "mid", typeof msg.energy === "number" ? msg.energy : 0.75); return }
+    if (msg.evt === "theme") { onThemeObserved(msg.slug, true); return }
     if (typeof msg.denied === "boolean") inputDenied = msg.denied
+    if (typeof msg.backend === "string") backendName = msg.backend
     if (Array.isArray(msg.packs)) packs = msg.packs
     if (Array.isArray(msg.mouse_packs)) mousePacks = msg.mouse_packs
-    if (msg.evt === "hello") {
-      connected = true
-      pushState()
+    if (typeof msg.kpm === "number" && Array.isArray(msg.rhythm)) {
+      statsKpm = msg.kpm
+      statsWpm = typeof msg.wpm === "number" ? msg.wpm : Math.round(msg.kpm / 5)
+      statsTotal = typeof msg.total === "number" ? msg.total : statsTotal
+      statsRhythm = msg.rhythm
     }
+    if (msg.evt === "hello") { connected = true; pushState() }
     if (msg.ok === false && msg.error && String(msg.error).indexOf("default.opus") >= 0) {
-      // Configured pack vanished from disk: fall back to the default, else the first one available.
       var err = String(msg.error)
       if (err.indexOf("/mouse/") >= 0) {
-        if (mousePacks.length) setMousePack(metaFor(mousePacks, "logitech") ? "logitech" : mousePacks[0].id)
+        if (mousePacks.length) setMousePack(H.metaFor(mousePacks, "logitech") ? "logitech" : mousePacks[0].id)
       } else if (packs.length) {
-        setPack(metaFor(packs, "mx-blue") ? "mx-blue" : packs[0].id)
+        setPack(H.metaFor(packs, "mx-blue") ? "mx-blue" : packs[0].id)
       }
     }
   }
 
-  // ---- dev reload ----
-  // The shell's plugin hot reload re-reads manifests but keeps the QML it has
-  // already compiled: shell.qml guards its cache clear on Qt.clearComponentCache,
-  // which QML does not have, so edited panels never appear. Quickshell.reload()
-  // rebuilds the engine from disk, which is the only thing that does. Registered
-  // only while a `.dev` marker file sits in the plugin directory, so an installed
-  // copy exposes nothing; tools/dev-reload creates the marker and calls this.
   property bool devMode: false
-
-  FileView {
-    id: devMarker
-    path: root.pluginDir + ".dev"
-    printErrors: false
-    onLoaded: root.devMode = true
-    onLoadFailed: root.devMode = false
-  }
-
+  FileView { id: devMarker; path: root.pluginDir + ".dev"; printErrors: false; onLoaded: root.devMode = true; onLoadFailed: root.devMode = false }
   IpcHandler {
     target: "omaclack.dev"
     enabled: root.devMode
-
-    function reloadShell(): string {
-      // Answer before the engine goes away, or the caller reads a closed socket.
-      Qt.callLater(function() { Quickshell.reload(false) })
-      return "ok"
-    }
+    function reloadShell(): string { Qt.callLater(function() { Quickshell.reload(false) }); return "ok" }
   }
 
-  Component.onDestruction: {
-    if (saveDebounce.running) root.flushSave()
-    send({ cmd: "quit" })
-    daemon.running = false
-  }
+  Component.onDestruction: { if (saveDebounce.running) root.flushSave(); send({ cmd: "quit" }); daemon.running = false }
 }

@@ -8,8 +8,10 @@
 //! by this process mixes the active voices in its realtime callback. The
 //! stream is deactivated after a short idle so the sink can suspend.
 
+use crate::decode::{decode, RATE};
+use crate::dsp::{DspConfig, MasterDsp, PlayParams};
 use crate::packs::Pack;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,6 @@ use std::time::{Duration, Instant};
 // Cap on live voices/child processes: bounds memory and CPU under a very fast
 // typist or a stuck key, past which the oldest voice is dropped for a new one.
 const MAX_CONCURRENT: usize = 24;
-pub const RATE: u32 = 48000;
 // How long the stream stays active with no live voices before it is put back to
 // sleep, so PipeWire can suspend the sink instead of running silence forever.
 const IDLE_S: f64 = 2.5;
@@ -28,8 +29,9 @@ const IDLE_S: f64 = 2.5;
 /// below).
 pub trait Player {
     fn name(&self) -> &'static str;
-    fn play(&mut self, path: &Path, volume: f32, pan: f32);
-    fn preload(&mut self, _pack: &Pack) {}
+    fn play_params(&mut self, path: &Path, params: PlayParams);
+    fn set_dsp(&mut self, _cfg: DspConfig) {}
+    fn retain_packs(&mut self, _packs: &[&Pack]) {}
     fn set_muted(&mut self, m: bool);
     fn muted(&self) -> bool;
     fn stream_ok(&self) -> bool;
@@ -56,10 +58,9 @@ impl SpawnPlayer {
 impl Player for SpawnPlayer {
     fn name(&self) -> &'static str { "spawn" }
     // Opportunistically reap finished children before spawning another, so `live`
-    // (and the process table) does not grow unbounded; no pan support (pw-play
-    // has no per-call stereo-position option).
-    fn play(&mut self, path: &Path, volume: f32, _pan: f32) {
-        let g = if self.muted { 0.0 } else { volume.clamp(0.0, 1.0) };
+    // (and the process table) does not grow unbounded; no pan/DSP support.
+    fn play_params(&mut self, path: &Path, params: PlayParams) {
+        let g = if self.muted { 0.0 } else { params.gain.clamp(0.0, 1.0) };
         if g == 0.0 { return; }
         self.live.retain_mut(|c| c.try_wait().ok().flatten().is_none());
         if self.live.len() >= MAX_CONCURRENT { return; }
@@ -76,67 +77,29 @@ impl Player for SpawnPlayer {
     fn stream_ok(&self) -> bool { self.ok }
 }
 
-// ------------------------------------------------------------------ libsndfile
-
-// Mirrors libsndfile's SF_INFO layout; must stay field-for-field compatible.
-#[repr(C)]
-struct SfInfo { frames: i64, samplerate: i32, channels: i32, format: i32, sections: i32, seekable: i32 }
-
-// The only FFI surface in this daemon: three libsndfile calls to decode a sample
-// file. Only ever called on files under the packs directories (shipped or
-// imported by the user), never on attacker-controlled input from the socket.
-#[link(name = "sndfile")]
-extern "C" {
-    fn sf_open(path: *const libc::c_char, mode: libc::c_int, info: *mut SfInfo) -> *mut libc::c_void;
-    fn sf_readf_float(f: *mut libc::c_void, ptr: *mut f32, frames: i64) -> i64;
-    fn sf_close(f: *mut libc::c_void) -> libc::c_int;
-}
-
-/// Decode to interleaved stereo f32 at RATE. Mono is duplicated; other rates
-/// are linearly resampled (shipped packs are already 48 kHz).
-fn decode(path: &Path) -> Option<Arc<Vec<f32>>> {
-    let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    let mut info = SfInfo { frames: 0, samplerate: 0, channels: 0, format: 0, sections: 0, seekable: 0 };
-    let f = unsafe { sf_open(c.as_ptr(), 0x10, &mut info) };
-    if f.is_null() || info.channels <= 0 || info.frames <= 0 { return None; }
-    let ch = info.channels as usize;
-    let mut buf = vec![0f32; info.frames as usize * ch];
-    let got = unsafe { sf_readf_float(f, buf.as_mut_ptr(), info.frames) } as usize;
-    unsafe { sf_close(f) };
-    buf.truncate(got * ch);
-    let mut stereo: Vec<f32> = Vec::with_capacity(got * 2);
-    for i in 0..got {
-        let l = buf[i * ch];
-        let r = if ch > 1 { buf[i * ch + 1] } else { l };
-        stereo.push(l); stereo.push(r);
-    }
-    if info.samplerate as u32 != RATE && info.samplerate > 0 {
-        let ratio = info.samplerate as f64 / RATE as f64;
-        let out_frames = (got as f64 / ratio) as usize;
-        let mut out = Vec::with_capacity(out_frames * 2);
-        for i in 0..out_frames {
-            let src = i as f64 * ratio;
-            let i0 = src.floor() as usize;
-            let i1 = (i0 + 1).min(got - 1);
-            let t = (src - i0 as f64) as f32;
-            for c in 0..2 { out.push(stereo[i0 * 2 + c] * (1.0 - t) + stereo[i1 * 2 + c] * t); }
-        }
-        stereo = out;
-    }
-    Some(Arc::new(stereo))
-}
-
 // ------------------------------------------------------------------ in-process
 
-// One in-flight sample: shared decoded audio, playback position and this
-// press's own volume/pan (samples are shared read-only across voices; only
-// `pos` advances per voice).
-struct Voice { data: Arc<Vec<f32>>, pos: usize, gain: f32, pan: f32 }
+// One in-flight sample: shared decoded audio, fractional frame position, pitch
+// rate, optional high-pass + frame-limit fadeout for synthetic upstroke/scroll.
+struct Voice {
+    data: Arc<Vec<f32>>,
+    pos: f32,
+    played: usize,
+    gain: f32,
+    pan: f32,
+    rate: f32,
+    max_frames: usize,
+    highpass: bool,
+    hp_in: [f32; 2],
+    hp_out: [f32; 2],
+}
 
 /// Shared between the main thread and the PipeWire realtime thread behind a
-/// Mutex: the live voice list, and the bookkeeping the idle timer needs.
+/// Mutex: the live voice list, master DSP state/config, and idle bookkeeping.
 pub struct Mix {
     voices: Vec<Voice>,
+    dsp: MasterDsp,
+    dsp_cfg: DspConfig,
     last_activity: Instant,
     active: bool,          // stream currently active (set from the PipeWire thread)
 }
@@ -163,7 +126,13 @@ impl InProcessPlayer {
     // broken PipeWire install fails fast here and main() falls back to
     // SpawnPlayer instead of running with a half-initialized backend.
     pub fn new() -> Result<Self, String> {
-        let mix = Arc::new(Mutex::new(Mix { voices: Vec::new(), last_activity: Instant::now(), active: false }));
+        let mix = Arc::new(Mutex::new(Mix {
+            voices: Vec::new(),
+            dsp: MasterDsp::new(),
+            dsp_cfg: DspConfig::default(),
+            last_activity: Instant::now(),
+            active: false,
+        }));
         let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stream_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = pipewire::channel::channel::<Msg>();
@@ -182,7 +151,7 @@ impl InProcessPlayer {
         Ok(InProcessPlayer { muted: false, cache: HashMap::new(), mix, stream_on, tx, thread: Some(thread), ok })
     }
 
-    // Decode-once, keep-forever (until preload() evicts it) cache, keyed by path.
+    // Decode-once, keep-forever (until retain_packs() evicts it) cache, keyed by path.
     fn sample(&mut self, path: &Path) -> Option<Arc<Vec<f32>>> {
         if let Some(s) = self.cache.get(path) { return Some(s.clone()); }
         let s = decode(path)?;
@@ -195,17 +164,27 @@ impl Player for InProcessPlayer {
     fn name(&self) -> &'static str { "inprocess" }
 
     // Push a voice onto the shared mix (the RT thread's process callback picks it
-    // up on its next cycle) and wake the stream only if it was asleep: every
-    // other press while already active is just a Vec push under the mutex, no
-    // channel send, keeping the hot path cheap.
-    fn play(&mut self, path: &Path, volume: f32, pan: f32) {
-        let g = if self.muted { 0.0 } else { volume.clamp(0.0, 1.0) };
+    // up on its next cycle) and wake the stream only if it was asleep.
+    fn play_params(&mut self, path: &Path, params: PlayParams) {
+        let g = if self.muted { 0.0 } else { params.gain.clamp(0.0, 1.5) };
         if g == 0.0 { return; }
         let data = match self.sample(path) { Some(d) => d, None => return };
+        if data.len() < 2 { return; }
         let need_wake = {
             let mut m = self.mix.lock().unwrap();
             if m.voices.len() >= MAX_CONCURRENT { m.voices.remove(0); }
-            m.voices.push(Voice { data, pos: 0, gain: g, pan });
+            m.voices.push(Voice {
+                data,
+                pos: 0.0,
+                played: 0,
+                gain: g,
+                pan: params.pan,
+                rate: params.rate.clamp(0.5, 2.5),
+                max_frames: params.max_frames,
+                highpass: params.highpass,
+                hp_in: [0.0; 2],
+                hp_out: [0.0; 2],
+            });
             m.last_activity = Instant::now();
             !m.active
         };
@@ -215,14 +194,17 @@ impl Player for InProcessPlayer {
         }
     }
 
+    fn set_dsp(&mut self, cfg: DspConfig) {
+        self.mix.lock().unwrap().dsp_cfg = cfg;
+    }
+
     // Called every poll loop iteration; asks the PipeWire thread to deactivate
-    // the stream once nothing has played for IDLE_S. The actual set_active(false)
-    // happens over there (see pw_thread), not here.
+    // the stream once nothing has played (and room tail died) for IDLE_S.
     fn tick(&mut self) {
         if !self.stream_on.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let sleep = {
             let m = self.mix.lock().unwrap();
-            m.voices.is_empty() && m.last_activity.elapsed().as_secs_f64() > IDLE_S
+            m.voices.is_empty() && !m.dsp.has_tail() && m.last_activity.elapsed().as_secs_f64() > IDLE_S
         };
         if sleep { let _ = self.tx.send(Msg::Sleep); }
     }
@@ -231,17 +213,13 @@ impl Player for InProcessPlayer {
         if self.stream_on.load(std::sync::atomic::Ordering::Relaxed) { 500 } else { 3000 }
     }
 
-    fn preload(&mut self, pack: &Pack) {
-        // Decode the whole pack now so the first press of every key is instant.
-        // Drop what the previous pack cached to keep memory to the packs in use.
-        let files = pack.all_files();
-        let keep: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
-        let parent = files.first().and_then(|f| f.parent().map(|p| p.to_path_buf()));
-        if let Some(root) = parent.as_ref().map(|p| if p.ends_with("up") { p.parent().unwrap().to_path_buf() } else { p.clone() }) {
-            let is_mouse = root.to_string_lossy().contains("/mouse/");
-            self.cache.retain(|k, _| keep.contains(k) || k.to_string_lossy().contains("/mouse/") != is_mouse);
+    fn retain_packs(&mut self, packs: &[&Pack]) {
+        let mut keep: HashSet<PathBuf> = HashSet::new();
+        for p in packs {
+            for f in p.all_files() { keep.insert(f); }
         }
-        for f in files { self.sample(&f); }
+        self.cache.retain(|k, _| keep.contains(k));
+        for f in keep { self.sample(&f); }
     }
 
     fn set_muted(&mut self, m: bool) { self.muted = m; }
@@ -332,26 +310,49 @@ fn make_stream(core: &pipewire::core::CoreRc, mix: Arc<Mutex<Mix>>,
                     {
                         let mut m = mix.lock().unwrap();
                         for voice in m.voices.iter_mut() {
-                            let src = &voice.data[voice.pos..];
-                            let take = src.len().min(n * 2);
-                            if voice.pan.abs() < 1e-4 {
-                                for i in 0..take { out[i] += src[i] * voice.gain; }
+                            let total_frames = voice.data.len() / 2;
+                            let (gl, gr) = if voice.pan.abs() < 1e-4 {
+                                (voice.gain, voice.gain)
                             } else {
                                 // Equal-power stereo pan, same law as tools/build_sounds.py.
-                                let gl = (((1.0 - voice.pan) / 2.0).max(0.0).sqrt() * 1.15) * voice.gain;
-                                let gr = (((1.0 + voice.pan) / 2.0).max(0.0).sqrt() * 1.15) * voice.gain;
-                                let mut i = 0;
-                                while i + 1 < take {
-                                    out[i] += src[i] * gl;
-                                    out[i + 1] += src[i + 1] * gr;
-                                    i += 2;
+                                (
+                                    (((1.0 - voice.pan) / 2.0).max(0.0).sqrt() * 1.15) * voice.gain,
+                                    (((1.0 + voice.pan) / 2.0).max(0.0).sqrt() * 1.15) * voice.gain,
+                                )
+                            };
+                            let fade_start = if voice.max_frames > 0 { (voice.max_frames * 65) / 100 } else { usize::MAX };
+                            let fade_len = if voice.max_frames > fade_start { (voice.max_frames - fade_start) as f32 } else { 1.0 };
+                            for frame in 0..n {
+                                if voice.max_frames > 0 && voice.played >= voice.max_frames { break; }
+                                let i0 = voice.pos as usize;
+                                if i0 >= total_frames { break; }
+                                let i1 = (i0 + 1).min(total_frames - 1);
+                                let frac = voice.pos - i0 as f32;
+                                let mut sl = voice.data[i0 * 2] * (1.0 - frac) + voice.data[i1 * 2] * frac;
+                                let mut sr = voice.data[i0 * 2 + 1] * (1.0 - frac) + voice.data[i1 * 2 + 1] * frac;
+                                if voice.highpass {
+                                    let yl = 0.80 * (voice.hp_out[0] + sl - voice.hp_in[0]);
+                                    let yr = 0.80 * (voice.hp_out[1] + sr - voice.hp_in[1]);
+                                    voice.hp_in = [sl, sr];
+                                    voice.hp_out = [yl, yr];
+                                    sl = yl;
+                                    sr = yr;
                                 }
+                                let env = if voice.played >= fade_start {
+                                    (1.0 - (voice.played - fade_start) as f32 / fade_len).max(0.0)
+                                } else {
+                                    1.0
+                                };
+                                out[frame * 2] += sl * gl * env;
+                                out[frame * 2 + 1] += sr * gr * env;
+                                voice.pos += voice.rate;
+                                voice.played += 1;
                             }
-                            voice.pos += take;
                         }
-                        m.voices.retain(|v| v.pos < v.data.len());
+                        m.voices.retain(|v| (v.pos as usize) < (v.data.len() / 2) && (v.max_frames == 0 || v.played < v.max_frames));
+                        let cfg = m.dsp_cfg;
+                        m.dsp.process(out, cfg);
                     }
-                    for v in out.iter_mut() { *v = v.clamp(-1.0, 1.0); }
                     n
                 }
                 None => 0,
@@ -420,7 +421,7 @@ fn pw_thread(mix: Arc<Mutex<Mix>>, rx: pipewire::channel::Receiver<Msg>,
         Msg::Sleep => {
             let should = {
                 let m = mix_r.lock().unwrap();
-                m.active && m.voices.is_empty() && m.last_activity.elapsed().as_secs_f64() > IDLE_S
+                m.active && m.voices.is_empty() && !m.dsp.has_tail() && m.last_activity.elapsed().as_secs_f64() > IDLE_S
             };
             if should {
                 if let Some(s) = state_r.borrow().as_ref() { let _ = s.stream.set_active(false); }

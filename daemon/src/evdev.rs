@@ -6,8 +6,17 @@ use std::os::fd::RawFd;
 use std::time::Instant;
 
 const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
+const REL_WHEEL: u16 = 0x08;
 const EVIOCGNAME: libc::c_ulong = 0x8100_4506; // _IOC(_IOC_READ, 'E', 0x06, 256)
 const EVENT_SIZE: usize = 24; // struct input_event on 64-bit
+
+/// Filtered input events emitted from evdev.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Key { code: u16, down: bool },
+    Scroll { delta: i32 },
+}
 
 /// Tracks every currently-open /dev/input/event* fd (read-only) and its device
 /// name. `denied` is true only when every open attempt failed on permission and
@@ -58,11 +67,11 @@ impl InputReader {
         self.denied = self.denied && self.fds.is_empty();
     }
 
-    /// (code, down) for key presses and releases in whatever is readable now.
+    /// Key presses/releases and wheel notches in whatever is readable now.
     /// One non-blocking read of up to 64 raw events; a read error other than
     /// "would block", or EOF (device unplugged), drops the fd so a dead handle
     /// never sits in the poll set.
-    pub fn read_events(&mut self, fd: RawFd) -> Vec<(u16, bool)> {
+    pub fn read_events(&mut self, fd: RawFd) -> Vec<InputEvent> {
         let mut buf = [0u8; EVENT_SIZE * 64];
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n < 0 {
@@ -82,13 +91,10 @@ impl InputReader {
 }
 
 /// Parse packed `struct input_event` bytes (24 bytes each on 64-bit).
-/// Keeps only EV_KEY events with value 0 (up) or 1 (down): autorepeat (value 2)
-/// and every other event type (EV_REL/EV_ABS mouse motion, EV_SYN, LEDs, ...) are
-/// dropped here, before anything reaches Controller::play, so nothing but a
-/// filtered (code, down) pair ever leaves this module. Codes outside the
-/// keyboard range and the mouse-button range are dropped too (e.g. scroll wheel,
-/// joystick-only buttons).
-pub fn parse_events(buf: &[u8]) -> Vec<(u16, bool)> {
+/// Keeps EV_KEY press/release for keyboard + mouse buttons and EV_REL REL_WHEEL
+/// scroll notches. Autorepeat (value 2), pointer motion, SYN and joystick codes
+/// are dropped here before reaching Controller.
+pub fn parse_events(buf: &[u8]) -> Vec<InputEvent> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + EVENT_SIZE <= buf.len() {
@@ -96,9 +102,12 @@ pub fn parse_events(buf: &[u8]) -> Vec<(u16, bool)> {
         let code = u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
         let value = i32::from_ne_bytes([buf[off + 20], buf[off + 21], buf[off + 22], buf[off + 23]]);
         off += EVENT_SIZE;
-        if etype != EV_KEY || (value != 0 && value != 1) { continue; }
-        if code < super::KEY_MAX_KEYBOARD || (super::BTN_MOUSE_MIN..=super::BTN_MOUSE_MAX).contains(&code) {
-            out.push((code, value == 1));
+        if etype == EV_KEY && (value == 0 || value == 1) {
+            if code < super::KEY_MAX_KEYBOARD || (super::BTN_MOUSE_MIN..=super::BTN_MOUSE_MAX).contains(&code) {
+                out.push(InputEvent::Key { code, down: value == 1 });
+            }
+        } else if etype == EV_REL && code == REL_WHEEL && value != 0 {
+            out.push(InputEvent::Scroll { delta: value });
         }
     }
     out
@@ -127,15 +136,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_key_down_and_up_drops_repeat_and_motion() {
+    fn keeps_key_down_and_up_and_scroll_drops_repeat_and_motion() {
         let mut buf = Vec::new();
         buf.extend_from_slice(&ev(EV_KEY, 30, 1));      // a down
         buf.extend_from_slice(&ev(EV_KEY, 30, 0));      // a up
         buf.extend_from_slice(&ev(EV_KEY, 30, 2));      // repeat
-        buf.extend_from_slice(&ev(0x02, 0, 5));         // EV_REL
+        buf.extend_from_slice(&ev(EV_REL, 0, 5));       // REL_X motion
+        buf.extend_from_slice(&ev(EV_REL, REL_WHEEL, -1)); // scroll down
         buf.extend_from_slice(&ev(EV_KEY, 0x110, 1));   // BTN_LEFT
         buf.extend_from_slice(&ev(EV_KEY, 0x160, 1));   // joystick-ish
         buf.extend_from_slice(&ev(0x00, 0, 0));         // SYN
-        assert_eq!(parse_events(&buf), vec![(30, true), (30, false), (0x110, true)]);
+        assert_eq!(parse_events(&buf), vec![
+            InputEvent::Key { code: 30, down: true },
+            InputEvent::Key { code: 30, down: false },
+            InputEvent::Scroll { delta: -1 },
+            InputEvent::Key { code: 0x110, down: true },
+        ]);
     }
 }

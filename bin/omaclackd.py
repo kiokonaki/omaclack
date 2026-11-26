@@ -223,9 +223,12 @@ class Stats:
         for (a, _), (b, _) in zip(self.times, list(self.times)[1:]):
             buckets[min(9, int((b - a) * 1000 // 60))] += 1
         top = sorted(self.counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
-        return {"ok": True, "kpm": len(recent), "total": self.total,
-                "window": len(self.times), "rhythm": buckets,
-                "top": top}
+        return {"ok": True, "kpm": len(recent), "wpm": int(round(len(recent) / 5.0)),
+                "total": self.total, "window": len(self.times), "rhythm": buckets, "top": top}
+
+
+STABILIZED_KEYS = {14, 15, 28, 42, 54, 57, 58, 96}
+VALID_SPACES = {"dry", "desk", "studio"}
 
 
 # ---------------------------------------------------------------- controller
@@ -237,10 +240,17 @@ class Controller:
         self.mouse_roots = list(mouse_roots)
         self.stats = Stats()
         self.pack = None
+        self.accent_pack = None
         self.mouse_pack = None
         self.mouse_enabled = True
+        self.scroll_enabled = False
         self.enabled = True
         self.velocity = True
+        self.humanize = True
+        self.upstroke = False
+        self.upstroke_gain = 0.30
+        self.tone = 0
+        self.space = "dry"
         self.volume = 0.7        # keyboard
         self.mouse_volume = 0.7
         self.last_press = None
@@ -256,6 +266,13 @@ class Controller:
         self.pack = Pack(name, self.pack_roots)
         return self.pack.name
 
+    def load_accent_pack(self, name):
+        if not name:
+            self.accent_pack = None
+            return None
+        self.accent_pack = Pack(name, self.pack_roots)
+        return self.accent_pack.name
+
     def load_mouse_pack(self, name):
         self.mouse_pack = Pack(name, self.mouse_roots)
         return self.mouse_pack.name
@@ -264,6 +281,7 @@ class Controller:
         return {
             "ok": True,
             "pack": self.pack.name if self.pack else None,
+            "accent_pack": self.accent_pack.name if self.accent_pack else None,
             "packs": [pack_meta(p, self.pack_roots) for p in list_packs(self.pack_roots)],
             "mouse_pack": self.mouse_pack.name if self.mouse_pack else None,
             "mouse_packs": [pack_meta(p, self.mouse_roots) for p in list_packs(self.mouse_roots)],
@@ -272,7 +290,13 @@ class Controller:
             "muted": self.player.muted,
             "enabled": self.enabled,
             "mouse": self.mouse_enabled,
+            "scroll": self.scroll_enabled,
             "velocity": self.velocity,
+            "humanize": self.humanize,
+            "upstroke": self.upstroke,
+            "upstroke_gain": int(round(self.upstroke_gain * 100)),
+            "tone": self.tone,
+            "space": self.space,
             "devices": sorted(self.devices, key=lambda n: -self.devices[n]),
             "user_dir": USER_DIR,
             "backend": "spawn",
@@ -296,6 +320,8 @@ class Controller:
             if not self.mouse_enabled:
                 return None
             pack, volume = self.mouse_pack or pack, self.mouse_volume
+        elif code in STABILIZED_KEYS and self.accent_pack is not None:
+            pack = self.accent_pack
         if pack is None:
             return None
         if down:
@@ -305,12 +331,16 @@ class Controller:
                 self.stats.press(code, now)
                 if device:
                     self.devices[device] = self.devices.get(device, 0) + 1
+            path = pack.sample_for(code, True)
         else:
-            # Keys sound on press only; mouse buttons click on press and release.
-            if not is_mouse:
+            if is_mouse:
+                volume *= RELEASE_GAIN
+                path = pack.sample_for(code, False)
+            elif self.upstroke:
+                volume *= self.upstroke_gain
+                path = pack.sample_for(code, False) or pack.sample_for(code, True)
+            else:
                 return None
-            volume *= RELEASE_GAIN
-        path = pack.sample_for(code, down)
         if path is None:
             return None
         self.player.play(path, volume)
@@ -326,6 +356,8 @@ class Controller:
                 return {"ok": lat is not None, "latency_ms": lat}
             if cmd == "load":
                 return {"ok": True, "pack": self.load_pack(str(msg.get("pack", "")))}
+            if cmd == "accentpack":
+                return {"ok": True, "accent_pack": self.load_accent_pack(str(msg.get("pack", "")))}
             if cmd == "mousepack":
                 return {"ok": True, "mouse_pack": self.load_mouse_pack(str(msg.get("pack", "")))}
             if cmd == "volume":
@@ -345,9 +377,30 @@ class Controller:
             if cmd == "mouse":
                 self.mouse_enabled = bool(msg.get("value", True))
                 return {"ok": True, "mouse": self.mouse_enabled}
+            if cmd == "scroll":
+                self.scroll_enabled = bool(msg.get("value", False))
+                return {"ok": True, "scroll": self.scroll_enabled}
             if cmd == "velocity":
                 self.velocity = bool(msg.get("value", True))
                 return {"ok": True, "velocity": self.velocity}
+            if cmd == "humanize":
+                self.humanize = bool(msg.get("value", True))
+                return {"ok": True, "humanize": self.humanize}
+            if cmd == "upstroke":
+                if "value" in msg:
+                    self.upstroke = bool(msg.get("value"))
+                if "gain" in msg and msg.get("gain") is not None:
+                    self.upstroke_gain = max(0, min(100, int(msg.get("gain")))) / 100.0
+                return {"ok": True, "upstroke": self.upstroke, "upstroke_gain": int(round(self.upstroke_gain * 100))}
+            if cmd == "tone":
+                self.tone = max(-100, min(100, int(msg.get("value", 0))))
+                return {"ok": True, "tone": self.tone}
+            if cmd == "space":
+                sp = str(msg.get("value", "")).strip().lower()
+                if sp not in VALID_SPACES:
+                    return {"ok": False, "error": "invalid space"}
+                self.space = sp
+                return {"ok": True, "space": self.space}
             if cmd == "stats":
                 r = self.stats.report(time.monotonic())
                 r["devices"] = sorted(self.devices, key=lambda n: -self.devices[n])

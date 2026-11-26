@@ -53,8 +53,9 @@ impl Stats {
         }
         let mut top: Vec<(&u16, &u64)> = self.counts.iter().collect();
         top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let wpm = (recent as f64 / 5.0).round() as u64;
         json!({
-            "ok": true, "kpm": recent, "total": self.total, "window": self.times.len(),
+            "ok": true, "kpm": recent, "wpm": wpm, "total": self.total, "window": self.times.len(),
             "rhythm": buckets, "top": top.iter().take(5).map(|(c, n)| json!([c, n])).collect::<Vec<_>>(),
         })
     }
