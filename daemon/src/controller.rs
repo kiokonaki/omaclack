@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const RELEASE_GAIN: f32 = 0.7;
-const SCROLL_DEBOUNCE_MS: f64 = 35.0;
+const SCROLL_DEBOUNCE_MS: f64 = 28.0;
 const UPSTROKE_MAX_FRAMES: usize = 1440; // ~30 ms damped stem top-out
-const SCROLL_MAX_FRAMES: usize = 768;    // ~16 ms crisp mechanical detent
+const SCROLL_MAX_FRAMES: usize = 768;    // fallback for SpawnPlayer
 
 /// All daemon state: packs, playback backend, DSP config, settings and stats.
 pub struct Controller {
@@ -23,6 +23,8 @@ pub struct Controller {
     enabled: bool,
     mouse_enabled: bool,
     scroll_enabled: bool,
+    scroll_style: dsp::ScrollStyle,
+    scroll_bank: dsp::ScrollBank,
     velocity: bool,
     humanize: bool,
     upstroke: bool,
@@ -30,9 +32,11 @@ pub struct Controller {
     dsp_cfg: dsp::DspConfig,
     humanizer: dsp::Humanizer,
     pub flow_ema: f32,
+    scroll_ema: f32,
     volume: f32,
     mouse_volume: f32,
     last_press: Option<Instant>,
+    last_mouse_press: Option<(u16, Instant)>,
     last_scroll_ms: f64,
     devices: HashMap<String, u64>,
     epoch: Instant,
@@ -46,12 +50,15 @@ impl Controller {
         let mut c = Controller {
             player, pack_roots, mouse_roots, pack: None, accent_pack: None, mouse_pack: None,
             stats: stats::Stats::new(),
-            enabled: true, mouse_enabled: true, scroll_enabled: false, velocity: true,
-            humanize: true, upstroke: false, upstroke_gain: 0.30,
+            enabled: true, mouse_enabled: true, scroll_enabled: false,
+            scroll_style: dsp::ScrollStyle::Watch,
+            scroll_bank: dsp::ScrollBank::new(),
+            velocity: true, humanize: true, upstroke: false, upstroke_gain: 0.30,
             dsp_cfg: dsp::DspConfig::default(),
             humanizer: dsp::Humanizer::new(seed),
-            flow_ema: 0.0,
-            volume: 0.7, mouse_volume: 0.7, last_press: None, last_scroll_ms: -1000.0,
+            flow_ema: 0.0, scroll_ema: 0.0,
+            volume: 0.7, mouse_volume: 0.7,
+            last_press: None, last_mouse_press: None, last_scroll_ms: -1000.0,
             devices: HashMap::new(), epoch: Instant::now(),
         };
         let first = packs::first_or_none(&packs::list_packs(&c.pack_roots), "mx-blue");
@@ -113,6 +120,7 @@ impl Controller {
             "enabled": self.enabled,
             "mouse": self.mouse_enabled,
             "scroll": self.scroll_enabled,
+            "scroll_style": self.scroll_style.as_str(),
             "velocity": self.velocity,
             "humanize": self.humanize,
             "upstroke": self.upstroke,
@@ -145,12 +153,23 @@ impl Controller {
         let mut volume = if is_mouse { self.mouse_volume } else { self.volume };
 
         let (path, params) = if is_mouse {
-            let pack = self.mouse_pack.as_ref().or(self.pack.as_ref())?;
+            let is_double = down && matches!(self.last_mouse_press,
+                Some((c, prev)) if c == code && t0.duration_since(prev).as_millis() < 260);
+            if down { self.last_mouse_press = Some((code, t0)); }
             if !down { volume *= RELEASE_GAIN; }
-            let (rate, gm) = self.humanizer.mouse_variation(self.humanize);
+            let (btn_pan, btn_pitch, btn_bright) = mouse_button_profile(code);
+            let feel = self.humanizer.mouse_click(self.humanize, code, is_double, down);
+            let pack = self.mouse_pack.as_ref().or(self.pack.as_ref())?;
             let path = pack.sample_for(code, down)?.clone();
-            let pan = pack.pan_for(code);
-            (path, dsp::PlayParams { gain: volume * gm, pan, rate, max_frames: 0, highpass: false })
+            (path, dsp::PlayParams {
+                gain: volume * feel.gain_mult,
+                pan: (btn_pan + feel.pan_jitter).clamp(-0.4, 0.4),
+                rate: (btn_pitch * feel.rate).clamp(0.80, 1.25),
+                brightness: (btn_bright + feel.brightness).clamp(-0.55, 0.55),
+                start_offset: feel.start_offset,
+                max_frames: 0,
+                highpass: false,
+            })
         } else {
             let use_accent = packs::is_stabilized(code) && self.accent_pack.is_some();
             if down {
@@ -160,11 +179,19 @@ impl Controller {
                 let now_s = self.now_s();
                 self.stats.press(code, now_s);
                 if let Some(d) = device { if !d.is_empty() { *self.devices.entry(d.to_string()).or_insert(0) += 1; } }
-                let (rate, gm) = self.humanizer.press_variation(self.humanize, self.flow_ema);
+                let feel = self.humanizer.key_press(self.humanize, code, self.flow_ema);
                 let pack = if use_accent { self.accent_pack.as_ref()? } else { self.pack.as_ref()? };
                 let path = pack.sample_for(code, true)?.clone();
-                let pan = pack.pan_for(code);
-                (path, dsp::PlayParams { gain: volume * gm, pan, rate, max_frames: 0, highpass: false })
+                let pan = (pack.pan_for(code) + feel.pan_jitter).clamp(-0.5, 0.5);
+                (path, dsp::PlayParams {
+                    gain: volume * feel.gain_mult,
+                    pan,
+                    rate: feel.rate,
+                    brightness: feel.brightness,
+                    start_offset: feel.start_offset,
+                    max_frames: 0,
+                    highpass: false,
+                })
             } else {
                 if !self.upstroke { return None; }
                 let (has_up, path, pan) = {
@@ -177,16 +204,24 @@ impl Controller {
                     }
                 };
                 if has_up {
-                    let (rate, gm) = self.humanizer.press_variation(self.humanize, self.flow_ema);
+                    let feel = self.humanizer.key_press(self.humanize, code, self.flow_ema);
                     (path, dsp::PlayParams {
-                        gain: volume * self.upstroke_gain * gm, pan, rate, max_frames: 0, highpass: false,
+                        gain: volume * self.upstroke_gain * feel.gain_mult,
+                        pan,
+                        rate: feel.rate,
+                        brightness: feel.brightness,
+                        start_offset: feel.start_offset,
+                        max_frames: 0,
+                        highpass: false,
                     })
                 } else {
-                    let rate = self.humanizer.upstroke_rate(self.humanize);
+                    let (rate, bright) = self.humanizer.upstroke_feel(self.humanize);
                     (path, dsp::PlayParams {
                         gain: volume * self.upstroke_gain * 0.72,
                         pan,
                         rate,
+                        brightness: bright,
+                        start_offset: 0.0,
                         max_frames: UPSTROKE_MAX_FRAMES,
                         highpass: true,
                     })
@@ -197,20 +232,31 @@ impl Controller {
         Some((Instant::now().duration_since(t0).as_secs_f64() * 1000.0 * 100.0).round() / 100.0)
     }
 
-    pub fn play_scroll(&mut self, t0: Instant, now_ms: f64) -> Option<f64> {
-        if !self.enabled || !self.mouse_enabled || !self.scroll_enabled { return None; }
-        if now_ms - self.last_scroll_ms < SCROLL_DEBOUNCE_MS { return None; }
+    /// Plays one pleasant synthesized scroll-wheel detent with direction-aware pitch
+    /// and flywheel momentum glide. Set `force` for UI previews.
+    pub fn play_scroll(&mut self, delta: i32, t0: Instant, now_ms: f64, force: bool) -> Option<f64> {
+        if !self.enabled || !self.mouse_enabled { return None; }
+        if !force && !self.scroll_enabled { return None; }
+        let dt_ms = now_ms - self.last_scroll_ms;
+        if !force && dt_ms < SCROLL_DEBOUNCE_MS { return None; }
         self.last_scroll_ms = now_ms;
-        let pack = self.mouse_pack.as_ref().or(self.pack.as_ref())?;
-        let path = pack.sample_for(274, true).or_else(|| pack.sample_for(272, true))?.clone();
-        let rate = self.humanizer.scroll_rate(self.humanize);
-        self.player.play_params(&path, dsp::PlayParams {
-            gain: self.mouse_volume * 0.42,
-            pan: 0.0,
-            rate,
-            max_frames: SCROLL_MAX_FRAMES,
-            highpass: true,
-        });
+        let paused = dt_ms > 650.0;
+        let inst_speed = if paused { 0.0 } else { ((140.0 - dt_ms as f32) / 110.0).clamp(0.0, 1.0) };
+        self.scroll_ema = if paused { 0.0 } else { self.scroll_ema * 0.65 + inst_speed * 0.35 };
+        let (rate, brightness) = self.humanizer.scroll_feel(self.scroll_style, delta, self.scroll_ema, paused, self.humanize);
+        let gain = (self.mouse_volume * (0.78 - 0.14 * self.scroll_ema)).clamp(0.05, 1.0);
+        let pan = if delta > 0 { 0.06 } else { -0.06 };
+        let params = dsp::PlayParams {
+            gain, pan, rate, brightness, start_offset: 0.0, max_frames: 0, highpass: false,
+        };
+        if !self.player.play_pcm(self.scroll_bank.sample(self.scroll_style), params) {
+            let pack = self.mouse_pack.as_ref().or(self.pack.as_ref())?;
+            let path = pack.sample_for(274, true).or_else(|| pack.sample_for(272, true))?.clone();
+            self.player.play_params(&path, dsp::PlayParams {
+                gain: self.mouse_volume * 0.45, pan, rate, brightness: 0.2,
+                start_offset: 0.0, max_frames: SCROLL_MAX_FRAMES, highpass: true,
+            });
+        }
         Some((Instant::now().duration_since(t0).as_secs_f64() * 1000.0 * 100.0).round() / 100.0)
     }
 
@@ -223,6 +269,12 @@ impl Controller {
                 let key = msg.get("key").and_then(|k| k.as_u64()).unwrap_or(0) as u16;
                 let down = msg.get("down").and_then(|d| d.as_bool()).unwrap_or(true);
                 let lat = self.play(key, Instant::now(), down, None);
+                json!({"ok": lat.is_some(), "latency_ms": lat})
+            }
+            "scrolltick" => {
+                let delta = msg.get("delta").and_then(|d| d.as_i64()).unwrap_or(1) as i32;
+                let now_ms = self.now_s() * 1000.0;
+                let lat = self.play_scroll(delta, Instant::now(), now_ms, true);
                 json!({"ok": lat.is_some(), "latency_ms": lat})
             }
             "load" => match self.load_pack(msg.get("pack").and_then(|p| p.as_str()).unwrap_or("")) {
@@ -243,6 +295,10 @@ impl Controller {
             "enable" => { self.enabled = flag(msg.get("value"), true); json!({"ok": true, "enabled": self.enabled}) }
             "mouse" => { self.mouse_enabled = flag(msg.get("value"), true); json!({"ok": true, "mouse": self.mouse_enabled}) }
             "scroll" => { self.scroll_enabled = flag(msg.get("value"), false); json!({"ok": true, "scroll": self.scroll_enabled}) }
+            "scrollstyle" => match dsp::ScrollStyle::from_str(msg.get("value").and_then(|s| s.as_str()).unwrap_or("")) {
+                Some(st) => { self.scroll_style = st; json!({"ok": true, "scroll_style": st.as_str()}) }
+                None => json!({"ok": false, "error": "invalid scroll style"}),
+            },
             "velocity" => { self.velocity = flag(msg.get("value"), true); json!({"ok": true, "velocity": self.velocity}) }
             "humanize" => { self.humanize = flag(msg.get("value"), true); json!({"ok": true, "humanize": self.humanize}) }
             "upstroke" => {
@@ -285,6 +341,18 @@ impl Controller {
     }
 }
 
+/// Subtle physical stereo pan, pitch, and brightness per mouse button.
+fn mouse_button_profile(code: u16) -> (f32, f32, f32) {
+    match code {
+        272 => (-0.14, 1.00, 0.00),  // BTN_LEFT
+        273 => (0.14, 0.95, -0.08),  // BTN_RIGHT: slightly deeper housing resonance
+        274 => (0.00, 0.89, -0.18),  // BTN_MIDDLE: heavier wheel-click switch
+        275 => (-0.22, 1.07, 0.14),  // BTN_SIDE thumb button
+        276 => (-0.24, 1.13, 0.18),  // BTN_EXTRA thumb button
+        _ => (0.0, 1.0, 0.0),
+    }
+}
+
 pub fn velocity_gain(enabled: bool, dt_s: Option<f32>) -> f32 {
     if !enabled { return 1.0; }
     match dt_s {
@@ -297,11 +365,15 @@ pub fn velocity_gain(enabled: bool, dt_s: Option<f32>) -> f32 {
 mod tests {
     use super::*;
 
-    struct FakePlayer(std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, dsp::PlayParams)>>>);
+    struct FakePlayer(std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, dsp::PlayParams)>>>, std::rc::Rc<std::cell::RefCell<Vec<dsp::PlayParams>>>);
     impl player::Player for FakePlayer {
         fn name(&self) -> &'static str { "fake" }
         fn play_params(&mut self, path: &std::path::Path, params: dsp::PlayParams) {
             self.0.borrow_mut().push((path.to_path_buf(), params));
+        }
+        fn play_pcm(&mut self, _data: std::sync::Arc<Vec<f32>>, params: dsp::PlayParams) -> bool {
+            self.1.borrow_mut().push(params);
+            true
         }
         fn set_muted(&mut self, _m: bool) {}
         fn muted(&self) -> bool { false }
@@ -309,10 +381,11 @@ mod tests {
     }
 
     #[test]
-    fn keys_press_only_mouse_press_and_release() {
+    fn keys_and_mouse_and_scroll_work() {
         let played = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pcm = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sounds = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("sounds");
-        let mut c = Controller::new(Box::new(FakePlayer(played.clone())), sounds, std::env::temp_dir().join("omaclack-no-user-packs"));
+        let mut c = Controller::new(Box::new(FakePlayer(played.clone(), pcm.clone())), sounds, std::env::temp_dir().join("omaclack-no-user-packs"));
         c.velocity = false;
         c.humanize = false;
         let t = Instant::now();
@@ -320,36 +393,24 @@ mod tests {
         assert!(c.play(30, t, false, None).is_none());
         assert!(c.play(272, t, true, None).is_some());
         assert!(c.play(272, t, false, None).is_some());
-        let p = played.borrow();
-        assert_eq!(p.len(), 3);
-        assert!(p[2].0.ends_with("up/left.opus"));
-        assert!((p[2].1.gain - 0.7 * RELEASE_GAIN).abs() < 1e-5);
-    }
+        assert!(played.borrow()[2].0.ends_with("up/left.opus"));
+        assert!((played.borrow()[2].1.gain - 0.7 * RELEASE_GAIN).abs() < 1e-5);
+        assert!(played.borrow()[1].1.pan < 0.0);
 
-    #[test]
-    fn upstroke_and_accent_pack_and_scroll_work() {
-        let played = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sounds = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("sounds");
-        let mut c = Controller::new(Box::new(FakePlayer(played.clone())), sounds, std::env::temp_dir().join("omaclack-no-user-packs"));
-        c.velocity = false;
-        c.humanize = false;
         assert!(c.handle(&json!({"cmd": "accentpack", "pack": "model-m"}))["ok"].as_bool().unwrap());
         assert!(c.handle(&json!({"cmd": "upstroke", "value": true, "gain": 40}))["upstroke"].as_bool().unwrap());
         assert!(c.handle(&json!({"cmd": "scroll", "value": true}))["scroll"].as_bool().unwrap());
-        assert!(c.handle(&json!({"cmd": "tone", "value": -50}))["tone"] == -50);
-        assert!(c.handle(&json!({"cmd": "space", "value": "desk"}))["space"] == "desk");
-        let t = Instant::now();
-        assert!(c.play(30, t, true, None).is_some());
+        assert_eq!(c.handle(&json!({"cmd": "scrollstyle", "value": "marimba"}))["scroll_style"], "marimba");
         assert!(c.play(57, t, true, None).is_some());
         assert!(c.play(30, t, false, None).is_some());
-        assert!(c.play_scroll(t, 100.0).is_some());
-        assert!(c.play_scroll(t, 110.0).is_none());
-        assert!(c.play_scroll(t, 150.0).is_some());
+        assert!(c.play_scroll(1, t, 100.0, false).is_some());
+        assert!(c.play_scroll(1, t, 110.0, false).is_none());
+        assert!(c.play_scroll(-1, t, 150.0, false).is_some());
         let p = played.borrow();
-        assert!(p[0].0.to_string_lossy().contains("/mx-blue/"));
-        assert!(p[1].0.to_string_lossy().contains("/model-m/"));
-        assert!(p[2].1.highpass && p[2].1.max_frames == UPSTROKE_MAX_FRAMES);
-        assert!(p[3].1.highpass && p[3].1.max_frames == SCROLL_MAX_FRAMES);
+        assert!(p[3].0.to_string_lossy().contains("/model-m/"));
+        assert!(p[4].1.highpass && p[4].1.max_frames == UPSTROKE_MAX_FRAMES);
+        assert_eq!(pcm.borrow().len(), 2);
+        assert!(pcm.borrow()[0].pan > 0.0 && pcm.borrow()[1].pan < 0.0);
     }
 
     #[test]

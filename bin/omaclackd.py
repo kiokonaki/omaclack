@@ -229,6 +229,7 @@ class Stats:
 
 STABILIZED_KEYS = {14, 15, 28, 42, 54, 57, 58, 96}
 VALID_SPACES = {"dry", "desk", "studio"}
+VALID_SCROLL_STYLES = {"watch", "marimba", "ratchet"}
 
 
 # ---------------------------------------------------------------- controller
@@ -244,6 +245,7 @@ class Controller:
         self.mouse_pack = None
         self.mouse_enabled = True
         self.scroll_enabled = False
+        self.scroll_style = "watch"
         self.enabled = True
         self.velocity = True
         self.humanize = True
@@ -291,6 +293,7 @@ class Controller:
             "enabled": self.enabled,
             "mouse": self.mouse_enabled,
             "scroll": self.scroll_enabled,
+            "scroll_style": self.scroll_style,
             "velocity": self.velocity,
             "humanize": self.humanize,
             "upstroke": self.upstroke,
@@ -380,6 +383,15 @@ class Controller:
             if cmd == "scroll":
                 self.scroll_enabled = bool(msg.get("value", False))
                 return {"ok": True, "scroll": self.scroll_enabled}
+            if cmd == "scrollstyle":
+                st = str(msg.get("value", "")).strip().lower()
+                if st not in VALID_SCROLL_STYLES:
+                    return {"ok": False, "error": "invalid scroll style"}
+                self.scroll_style = st
+                return {"ok": True, "scroll_style": self.scroll_style}
+            if cmd == "scrolltick":
+                lat = self.play(274, time.monotonic(), True)
+                return {"ok": lat is not None, "latency_ms": lat}
             if cmd == "velocity":
                 self.velocity = bool(msg.get("value", True))
                 return {"ok": True, "velocity": self.velocity}

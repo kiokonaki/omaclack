@@ -1,12 +1,4 @@
-//! Playback backends.
-//!
-//! SpawnPlayer: one `pw-play --volume g file` per event, children
-//! reaped on the next play. What the Python daemon did.
-//!
-//! InProcessPlayer: samples decoded once with libsndfile (the same decoder
-//! pw-play uses) into 48 kHz stereo f32, and a single PipeWire stream owned
-//! by this process mixes the active voices in its realtime callback. The
-//! stream is deactivated after a short idle so the sink can suspend.
+// Playback backends: SpawnPlayer (pw-play per event) and InProcessPlayer (PipeWire RT mixer).
 
 use crate::decode::{decode, RATE};
 use crate::dsp::{DspConfig, MasterDsp, PlayParams};
@@ -30,6 +22,7 @@ const IDLE_S: f64 = 2.5;
 pub trait Player {
     fn name(&self) -> &'static str;
     fn play_params(&mut self, path: &Path, params: PlayParams);
+    fn play_pcm(&mut self, _data: Arc<Vec<f32>>, _params: PlayParams) -> bool { false }
     fn set_dsp(&mut self, _cfg: DspConfig) {}
     fn retain_packs(&mut self, _packs: &[&Pack]) {}
     fn set_muted(&mut self, m: bool);
@@ -80,7 +73,7 @@ impl Player for SpawnPlayer {
 // ------------------------------------------------------------------ in-process
 
 // One in-flight sample: shared decoded audio, fractional frame position, pitch
-// rate, optional high-pass + frame-limit fadeout for synthetic upstroke/scroll.
+// rate, per-voice brightness tilt, optional high-pass + frame-limit fadeout.
 struct Voice {
     data: Arc<Vec<f32>>,
     pos: f32,
@@ -88,8 +81,10 @@ struct Voice {
     gain: f32,
     pan: f32,
     rate: f32,
+    brightness: f32,
     max_frames: usize,
     highpass: bool,
+    lp: [f32; 2],
     hp_in: [f32; 2],
     hp_out: [f32; 2],
 }
@@ -158,30 +153,24 @@ impl InProcessPlayer {
         self.cache.insert(path.to_path_buf(), s.clone());
         Some(s)
     }
-}
-
-impl Player for InProcessPlayer {
-    fn name(&self) -> &'static str { "inprocess" }
-
-    // Push a voice onto the shared mix (the RT thread's process callback picks it
-    // up on its next cycle) and wake the stream only if it was asleep.
-    fn play_params(&mut self, path: &Path, params: PlayParams) {
+    fn enqueue(&mut self, data: Arc<Vec<f32>>, params: PlayParams) {
         let g = if self.muted { 0.0 } else { params.gain.clamp(0.0, 1.5) };
-        if g == 0.0 { return; }
-        let data = match self.sample(path) { Some(d) => d, None => return };
-        if data.len() < 2 { return; }
+        if g == 0.0 || data.len() < 2 { return; }
+        let max_start = ((data.len() / 2).saturating_sub(2)) as f32;
         let need_wake = {
             let mut m = self.mix.lock().unwrap();
             if m.voices.len() >= MAX_CONCURRENT { m.voices.remove(0); }
             m.voices.push(Voice {
                 data,
-                pos: 0.0,
+                pos: params.start_offset.clamp(0.0, max_start),
                 played: 0,
                 gain: g,
-                pan: params.pan,
+                pan: params.pan.clamp(-1.0, 1.0),
                 rate: params.rate.clamp(0.5, 2.5),
+                brightness: params.brightness.clamp(-0.6, 0.6),
                 max_frames: params.max_frames,
                 highpass: params.highpass,
+                lp: [0.0; 2],
                 hp_in: [0.0; 2],
                 hp_out: [0.0; 2],
             });
@@ -192,6 +181,22 @@ impl Player for InProcessPlayer {
             self.stream_on.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = self.tx.send(Msg::Wake);
         }
+    }
+}
+
+impl Player for InProcessPlayer {
+    fn name(&self) -> &'static str { "inprocess" }
+
+    fn play_params(&mut self, path: &Path, params: PlayParams) {
+        if self.muted || params.gain <= 0.0 { return; }
+        if let Some(data) = self.sample(path) {
+            self.enqueue(data, params);
+        }
+    }
+
+    fn play_pcm(&mut self, data: Arc<Vec<f32>>, params: PlayParams) -> bool {
+        self.enqueue(data, params);
+        true
     }
 
     fn set_dsp(&mut self, cfg: DspConfig) {
@@ -244,9 +249,6 @@ struct StreamState {
     _listener: pipewire::stream::StreamListener<Arc<Mutex<Mix>>>,
 }
 
-// Serializes the one audio format we ever offer PipeWire: 2ch F32LE at RATE.
-// No negotiation over multiple formats; decode() already converts every sample
-// to this exact layout, so the stream only ever needs to advertise it once.
 fn format_pod() -> Vec<u8> {
     use pipewire::spa;
     let mut info = spa::param::audio::AudioInfoRaw::new();
@@ -267,11 +269,6 @@ fn format_pod() -> Vec<u8> {
     ).unwrap().0.into_inner()
 }
 
-/// Creates the stream and registers its two callbacks: `state_changed` tracks
-/// whether PipeWire reports an error (surfaced to the panel as `stream_ok`),
-/// `process` is the realtime audio callback that actually mixes and writes
-/// samples (see its own comments below). MEDIA_ROLE "Game" asks PipeWire for
-/// low-latency scheduling appropriate to short percussive sounds.
 fn make_stream(core: &pipewire::core::CoreRc, mix: Arc<Mutex<Mix>>,
                ok: Arc<std::sync::atomic::AtomicBool>) -> Result<StreamState, pipewire::Error> {
     use pipewire as pw;
@@ -330,6 +327,14 @@ fn make_stream(core: &pipewire::core::CoreRc, mix: Arc<Mutex<Mix>>,
                                 let frac = voice.pos - i0 as f32;
                                 let mut sl = voice.data[i0 * 2] * (1.0 - frac) + voice.data[i1 * 2] * frac;
                                 let mut sr = voice.data[i0 * 2 + 1] * (1.0 - frac) + voice.data[i1 * 2 + 1] * frac;
+                                if voice.brightness.abs() > 0.01 {
+                                    voice.lp[0] += 0.22 * (sl - voice.lp[0]);
+                                    voice.lp[1] += 0.22 * (sr - voice.lp[1]);
+                                    let b = voice.brightness;
+                                    let (lo, hi) = if b < 0.0 { (1.0 - 0.16 * b, 1.0 + 0.85 * b) } else { (1.0 - 0.12 * b, 1.0 + 0.65 * b) };
+                                    sl = voice.lp[0] * lo + (sl - voice.lp[0]) * hi;
+                                    sr = voice.lp[1] * lo + (sr - voice.lp[1]) * hi;
+                                }
                                 if voice.highpass {
                                     let yl = 0.80 * (voice.hp_out[0] + sl - voice.hp_in[0]);
                                     let yr = 0.80 * (voice.hp_out[1] + sr - voice.hp_in[1]);
@@ -373,11 +378,6 @@ fn make_stream(core: &pipewire::core::CoreRc, mix: Arc<Mutex<Mix>>,
     Ok(StreamState { stream, _listener: listener })
 }
 
-/// Runs for the daemon's whole lifetime on its own thread: connects to
-/// PipeWire, builds the stream, then runs `mainloop.run()` until Msg::Quit.
-/// Reports readiness (or a connect/stream error) once via `ready` so
-/// InProcessPlayer::new can fail fast instead of returning a player that will
-/// never actually make sound.
 fn pw_thread(mix: Arc<Mutex<Mix>>, rx: pipewire::channel::Receiver<Msg>,
              ready: std::sync::mpsc::Sender<Result<(), String>>, ok: Arc<std::sync::atomic::AtomicBool>,
              stream_on: Arc<std::sync::atomic::AtomicBool>) {

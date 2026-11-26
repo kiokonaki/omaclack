@@ -33,6 +33,7 @@ Item {
   property bool mouseEnabled: true
   property string mousePack: "logitech"
   property bool scrollEnabled: true
+  property string scrollStyle: "watch"
   property bool velocity: true
   property bool humanize: true
   property bool upstroke: true
@@ -203,6 +204,22 @@ Item {
   function setMousePack(name) { if (!name) return; mousePack = String(name); send({ cmd: "mousepack", pack: mousePack }); save() }
   function setMouseEnabled(v) { mouseEnabled = !!v; send({ cmd: "mouse", value: mouseEnabled }); save() }
   function setScrollEnabled(v) { scrollEnabled = !!v; send({ cmd: "scroll", value: scrollEnabled }); save() }
+  function setScrollStyle(st) {
+    var s = String(st || "watch").toLowerCase()
+    if (s !== "watch" && s !== "marimba" && s !== "ratchet") return
+    scrollStyle = s; send({ cmd: "scrollstyle", value: scrollStyle }); save()
+  }
+  readonly property var scrollPreviewDeltas: [1, 1, 1, -1, -1]
+  property int scrollPreviewStep: 0
+  function fireScrollPreviewStep() {
+    var d = root.scrollPreviewDeltas[root.scrollPreviewStep]
+    root.send({ cmd: "scrolltick", delta: d })
+    root.keyPressed("scroll", 0.55)
+    root.scrollPreviewStep++
+    if (root.scrollPreviewStep < root.scrollPreviewDeltas.length) scrollPreviewTimer.start()
+  }
+  Timer { id: scrollPreviewTimer; interval: 85; onTriggered: root.fireScrollPreviewStep() }
+  function previewScroll() { scrollPreviewTimer.stop(); scrollPreviewStep = 0; fireScrollPreviewStep() }
   function setVelocity(v) { velocity = !!v; send({ cmd: "velocity", value: velocity }); save() }
   function setHumanize(v) { humanize = !!v; send({ cmd: "humanize", value: humanize }); save() }
   function setUpstroke(v) { upstroke = !!v; send({ cmd: "upstroke", value: upstroke, gain: upstrokeGain }); save() }
@@ -377,6 +394,7 @@ Item {
     pushVolumes()
     send({ cmd: "mouse", value: mouseEnabled })
     send({ cmd: "scroll", value: scrollEnabled })
+    send({ cmd: "scrollstyle", value: scrollStyle })
     send({ cmd: "velocity", value: velocity })
     send({ cmd: "humanize", value: humanize })
     send({ cmd: "upstroke", value: upstroke, gain: upstrokeGain })

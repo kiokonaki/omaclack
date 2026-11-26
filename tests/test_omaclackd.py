@@ -246,6 +246,9 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(self.ctl.handle({"cmd": "space", "value": "desk"})["space"], "desk")
         self.assertFalse(self.ctl.handle({"cmd": "space", "value": "cave"})["ok"])
         self.assertTrue(self.ctl.handle({"cmd": "scroll", "value": True})["scroll"])
+        self.assertEqual(self.ctl.handle({"cmd": "scrollstyle", "value": "marimba"})["scroll_style"], "marimba")
+        self.assertFalse(self.ctl.handle({"cmd": "scrollstyle", "value": "bogus"})["ok"])
+        self.assertTrue(self.ctl.handle({"cmd": "scrolltick", "delta": 1})["ok"])
         self.assertFalse(self.ctl.handle({"cmd": "humanize", "value": False})["humanize"])
 
     def test_unknown_cmd(self):

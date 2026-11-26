@@ -47,7 +47,8 @@ function zoneForKey(key) {
 function serializeConfig(s) {
   return JSON.stringify({
     version: 3, enabled: s.enabled, volume: s.volume, pack: s.currentPack, accentPack: s.accentPack,
-    mouse: s.mouseEnabled, mousePack: s.mousePack, mouseVolume: s.mouseVolume, scrollEnabled: s.scrollEnabled,
+    mouse: s.mouseEnabled, mousePack: s.mousePack, mouseVolume: s.mouseVolume,
+    scrollEnabled: s.scrollEnabled, scrollStyle: s.scrollStyle,
     velocity: s.velocity, humanize: s.humanize, upstroke: s.upstroke, upstrokeGain: s.upstrokeGain,
     tone: s.tone, space: s.space, favorites: s.favorites, rotateMode: s.rotateMode, lastRotatedAt: s.lastRotatedAt,
     appPacks: s.appPacks, themePacks: s.themePacks, muteInMeetings: s.muteInMeetings,
@@ -67,6 +68,7 @@ function applyConfigJson(s, text) {
     if (typeof c.mouse === "boolean") s.mouseEnabled = c.mouse
     if (typeof c.mousePack === "string" && c.mousePack) s.mousePack = c.mousePack
     if (typeof c.scrollEnabled === "boolean") s.scrollEnabled = c.scrollEnabled
+    if (typeof c.scrollStyle === "string" && (c.scrollStyle === "watch" || c.scrollStyle === "marimba" || c.scrollStyle === "ratchet")) s.scrollStyle = c.scrollStyle
     if (typeof c.velocity === "boolean") s.velocity = c.velocity
     if (typeof c.humanize === "boolean") s.humanize = c.humanize
     if (typeof c.upstroke === "boolean") s.upstroke = c.upstroke

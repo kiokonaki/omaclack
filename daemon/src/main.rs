@@ -11,6 +11,7 @@ mod evdev;
 mod ipc;
 mod packs;
 mod player;
+mod scroll;
 mod stats;
 
 use controller::Controller;
@@ -174,13 +175,13 @@ fn main() {
                                     }));
                                 }
                             }
-                            evdev::InputEvent::Scroll { .. } => {
-                                if let Some(l) = ctl.play_scroll(now, now_ms) {
+                            evdev::InputEvent::Scroll { delta } => {
+                                if let Some(l) = ctl.play_scroll(delta, now, now_ms, false) {
                                     emit_pipe(&mut pipe, &json!({
                                         "evt": "key",
                                         "latency_ms": l,
                                         "zone": "scroll",
-                                        "energy": 0.45,
+                                        "energy": 0.48,
                                     }));
                                 }
                             }

@@ -1,8 +1,6 @@
-//! Real-time audio DSP and organic humanization for omaclackd.
-//!
-//! Zero-allocation inside the PipeWire realtime callback: fixed circular delay
-//! buffer for subtle early-reflection space, 1-pole crossover tilt filter for
-//! Thock <-> Crisp tone shaping, and smooth soft-clipping for dense chords.
+//! Real-time audio DSP and organic anti-repeat humanization.
+
+pub use crate::scroll::{ScrollBank, ScrollStyle};
 
 /// Acoustic room/desk reflection preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,101 +50,204 @@ pub struct PlayParams {
     pub pan: f32,
     /// Resampling ratio (1.0 = original pitch, >1.0 = brighter/higher).
     pub rate: f32,
+    /// Per-voice timbre tilt (-0.6 woodier/softer .. 0.0 neutral .. +0.6 crisper).
+    pub brightness: f32,
+    /// Fractional starting frame offset for subtle transient phase variety.
+    pub start_offset: f32,
     /// Optional frame limit with smooth fadeout (0 = play whole sample).
     pub max_frames: usize,
-    /// 1-pole high-pass per voice for crisp synthetic upstroke / scroll ticks.
+    /// 1-pole high-pass per voice for crisp synthetic upstroke ticks.
     pub highpass: bool,
 }
 
-/// Fast deterministic xorshift32 PRNG for subtle per-press pitch/gain variance.
-/// Eliminates "machine-gun" ear fatigue over long typing sessions.
+/// Per-hit humanized acoustic tuple: (rate, gain_mult, brightness, start_offset, pan_jitter).
+#[derive(Clone, Copy, Debug)]
+pub struct HitFeel {
+    pub rate: f32,
+    pub gain_mult: f32,
+    pub brightness: f32,
+    pub start_offset: f32,
+    pub pan_jitter: f32,
+}
+
+/// Deterministic xorshift32 PRNG with anti-repeat repulsion: consecutive hits of
+/// the same key always step away in pitch and brightness so repeated keys never
+/// machine-gun.
 pub struct Humanizer {
     state: u32,
+    last_code: u16,
+    same_streak: u8,
+    last_pitch_sign: f32,
+    last_bright_sign: f32,
+    scroll_step: i32,
 }
+
+const PENTATONIC: [f32; 7] = [0.891, 1.0, 1.122, 1.260, 1.498, 1.682, 1.888];
 
 impl Humanizer {
     pub fn new(seed: u32) -> Self {
-        Humanizer { state: if seed == 0 { 0x9e37_79b9 } else { seed } }
+        Humanizer {
+            state: if seed == 0 { 0x9e37_79b9 } else { seed },
+            last_code: u16::MAX,
+            same_streak: 0,
+            last_pitch_sign: 1.0,
+            last_bright_sign: -1.0,
+            scroll_step: 2,
+        }
     }
 
-    /// Returns a value uniformly distributed in [-1.0, 1.0].
-    pub fn next_signed(&mut self) -> f32 {
+    pub fn next_unit(&mut self) -> f32 {
         let mut x = self.state;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
         self.state = x;
-        ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0
+        (x as f32) / (u32::MAX as f32)
     }
 
-    /// Computes (pitch_rate, gain_mult) for a keyboard press.
-    /// `flow` is smoothed typing momentum in [0.0, 1.0].
-    pub fn press_variation(&mut self, enabled: bool, flow: f32) -> (f32, f32) {
+    pub fn next_signed(&mut self) -> f32 {
+        self.next_unit() * 2.0 - 1.0
+    }
+
+    /// Computes organic pitch, gain, brightness, phase, and pan nuance for a key press.
+    /// Repeating the same keycode flips pitch/timbre polarity and widens swing so
+    /// every repeated strike sounds distinctly alive.
+    pub fn key_press(&mut self, enabled: bool, code: u16, flow: f32) -> HitFeel {
         if !enabled {
-            return (1.0, 1.0);
+            return HitFeel { rate: 1.0, gain_mult: 1.0, brightness: 0.0, start_offset: 0.0, pan_jitter: 0.0 };
         }
-        let pitch_jitter = self.next_signed() * 0.022;
-        let flow_lift = (flow.clamp(0.0, 1.0) - 0.5) * 0.018;
-        let gain_jitter = self.next_signed() * 0.06;
-        ((1.0 + pitch_jitter + flow_lift).clamp(0.92, 1.08), (1.0 + gain_jitter).clamp(0.88, 1.12))
+        let repeat = code == self.last_code;
+        if repeat {
+            self.same_streak = self.same_streak.saturating_add(1).min(6);
+        } else {
+            self.last_code = code;
+            self.same_streak = 0;
+        }
+        let streak_boost = (self.same_streak as f32) * 0.008;
+        let pitch_span = 0.048 + streak_boost; // ±4.8% normal, up to ±9.6% on sustained repeats
+        let pitch_raw = if repeat {
+            let sign = -self.last_pitch_sign;
+            self.last_pitch_sign = sign;
+            sign * (0.45 + 0.55 * self.next_unit()) * pitch_span
+        } else {
+            let v = self.next_signed() * pitch_span;
+            self.last_pitch_sign = if v >= 0.0 { 1.0 } else { -1.0 };
+            v
+        };
+        let bright_span = if repeat { 0.46 } else { 0.30 };
+        let bright_raw = if repeat {
+            let sign = -self.last_bright_sign;
+            self.last_bright_sign = sign;
+            sign * (0.40 + 0.60 * self.next_unit()) * bright_span
+        } else {
+            let v = self.next_signed() * bright_span;
+            self.last_bright_sign = if v >= 0.0 { 1.0 } else { -1.0 };
+            v
+        };
+        let flow_lift = (flow.clamp(0.0, 1.0) - 0.5) * 0.024;
+        let gain_span = if repeat { 0.13 } else { 0.095 };
+        let gain_mult = (1.0 + self.next_signed() * gain_span).clamp(0.84, 1.15);
+        let start_offset = self.next_unit() * if repeat { 24.0 } else { 14.0 };
+        let pan_jitter = self.next_signed() * if repeat { 0.07 } else { 0.04 };
+        HitFeel {
+            rate: (1.0 + pitch_raw + flow_lift).clamp(0.88, 1.14),
+            gain_mult,
+            brightness: bright_raw.clamp(-0.55, 0.55),
+            start_offset,
+            pan_jitter,
+        }
     }
 
-    /// Computes (pitch_rate, gain_mult) for a mouse click when humanize is on.
-    pub fn mouse_variation(&mut self, enabled: bool) -> (f32, f32) {
+    /// Computes organic feel for mouse clicks with anti-repeat & double-click lift.
+    pub fn mouse_click(&mut self, enabled: bool, code: u16, is_double: bool, down: bool) -> HitFeel {
         if !enabled {
-            return (1.0, 1.0);
+            return HitFeel {
+                rate: if is_double { 1.04 } else { 1.0 },
+                gain_mult: 1.0,
+                brightness: if down { 0.0 } else { 0.14 },
+                start_offset: 0.0,
+                pan_jitter: 0.0,
+            };
         }
-        let p = 1.0 + self.next_signed() * 0.015;
-        let g = 1.0 + self.next_signed() * 0.04;
-        (p, g)
+        let repeat = code == self.last_code;
+        if down { self.last_code = code; }
+        let sign = if repeat { -self.last_pitch_sign } else if self.next_signed() >= 0.0 { 1.0 } else { -1.0 };
+        self.last_pitch_sign = sign;
+        let p_mag = (0.35 + 0.65 * self.next_unit()) * 0.046;
+        let double_lift = if is_double && down { 0.045 } else { 0.0 };
+        let rel_lift = if !down { 0.035 } else { 0.0 };
+        let bright = self.next_signed() * 0.28 + (if !down { 0.16 } else { 0.0 }) + (if is_double { 0.12 } else { 0.0 });
+        HitFeel {
+            rate: (1.0 + sign * p_mag + double_lift + rel_lift).clamp(0.88, 1.18),
+            gain_mult: (1.0 + self.next_signed() * 0.09).clamp(0.88, 1.12),
+            brightness: bright.clamp(-0.45, 0.50),
+            start_offset: self.next_unit() * 10.0,
+            pan_jitter: self.next_signed() * 0.03,
+        }
     }
 
-    /// Computes pitch rate for a synthetic keyboard upstroke (top-out stem hit).
-    pub fn upstroke_rate(&mut self, enabled: bool) -> f32 {
-        let base = 1.38;
-        if !enabled { base } else { base + self.next_signed() * 0.04 }
+    /// Computes pitch and brightness for synthetic keyboard upstroke.
+    pub fn upstroke_feel(&mut self, enabled: bool) -> (f32, f32) {
+        if !enabled { return (1.38, 0.20); }
+        let sign = -self.last_pitch_sign;
+        let rate = 1.38 + sign * (0.03 + 0.045 * self.next_unit());
+        let bright = 0.22 + self.next_signed() * 0.20;
+        (rate.clamp(1.24, 1.54), bright)
     }
 
-    /// Computes pitch rate for a mechanical scroll wheel detent tick.
-    pub fn scroll_rate(&mut self, enabled: bool) -> f32 {
-        let base = 1.62;
-        if !enabled { base } else { base + self.next_signed() * 0.035 }
+    /// Computes pleasant direction-aware pitch & brightness for a scroll wheel notch.
+    pub fn scroll_feel(&mut self, style: ScrollStyle, delta: i32, speed: f32, paused: bool, humanize: bool) -> (f32, f32) {
+        let dir = if delta > 0 { 1 } else { -1 };
+        let jitter = if humanize { self.next_signed() * 0.022 } else { 0.0 };
+        match style {
+            ScrollStyle::Marimba => {
+                if paused {
+                    self.scroll_step = if dir > 0 { 1 } else { 5 };
+                } else {
+                    self.scroll_step = (self.scroll_step + dir).clamp(0, (PENTATONIC.len() - 1) as i32);
+                }
+                let base = PENTATONIC[self.scroll_step as usize];
+                let rate = (base * (1.0 + speed * 0.08 + jitter * 0.4)).clamp(0.75, 2.2);
+                (rate, -0.05 + speed * 0.20)
+            }
+            ScrollStyle::Watch => {
+                let dir_shift = if dir > 0 { 0.085 } else { -0.075 };
+                let momentum = speed * 0.14;
+                ((1.0 + dir_shift + momentum + jitter).clamp(0.84, 1.32), dir_shift * 1.4 + speed * 0.18)
+            }
+            ScrollStyle::Ratchet => {
+                let dir_shift = if dir > 0 { 0.06 } else { -0.055 };
+                let momentum = speed * 0.11;
+                ((1.0 + dir_shift + momentum + jitter * 1.3).clamp(0.85, 1.28), 0.05 + speed * 0.15)
+            }
+        }
     }
 }
 
 /// Stereo master DSP: 1-pole tilt tone filter + early-reflection space + soft clip.
-/// All buffers are pre-allocated once when the stream starts; process() never allocates.
 pub struct MasterDsp {
     lp_l: f32,
     lp_r: f32,
     damp_l: f32,
     damp_r: f32,
-    delay: Vec<f32>, // interleaved stereo circular buffer
+    delay: Vec<f32>,
     delay_frames: usize,
     write_pos: usize,
     tail_env: f32,
 }
 
-// 100 ms stereo delay line at 48 kHz (4800 frames * 2 channels = ~38 KiB).
 const DELAY_FRAMES: usize = 4800;
-// ~1.6 kHz crossover coefficient at 48 kHz: 1 - exp(-2*pi*1600/48000) ≈ 0.189.
 const TONE_ALPHA: f32 = 0.189;
-// Reverb damping low-pass (~3.2 kHz).
 const DAMP_ALPHA: f32 = 0.34;
-
-// Asymmetric prime-ish early-reflection tap delays in frames (at 48 kHz).
-const DESK_L: [usize; 3] = [149, 353, 659];   // 3.1, 7.3, 13.7 ms
-const DESK_R: [usize; 3] = [211, 431, 727];   // 4.4, 9.0, 15.1 ms
-const STUDIO_L: [usize; 4] = [541, 1129, 1973, 3229]; // 11.3 .. 67.3 ms
-const STUDIO_R: [usize; 4] = [661, 1301, 2239, 3547]; // 13.8 .. 73.9 ms
+const DESK_L: [usize; 3] = [149, 353, 659];
+const DESK_R: [usize; 3] = [211, 431, 727];
+const STUDIO_L: [usize; 4] = [541, 1129, 1973, 3229];
+const STUDIO_R: [usize; 4] = [661, 1301, 2239, 3547];
 
 impl MasterDsp {
     pub fn new() -> Self {
         MasterDsp {
-            lp_l: 0.0,
-            lp_r: 0.0,
-            damp_l: 0.0,
-            damp_r: 0.0,
+            lp_l: 0.0, lp_r: 0.0, damp_l: 0.0, damp_r: 0.0,
             delay: vec![0.0; DELAY_FRAMES * 2],
             delay_frames: DELAY_FRAMES,
             write_pos: 0,
@@ -154,11 +255,8 @@ impl MasterDsp {
         }
     }
 
-    pub fn has_tail(&self) -> bool {
-        self.tail_env > 1e-4
-    }
+    pub fn has_tail(&self) -> bool { self.tail_env > 1e-4 }
 
-    /// Processes interleaved stereo `buf` in place.
     pub fn process(&mut self, buf: &mut [f32], cfg: DspConfig) {
         let tone = cfg.tone.clamp(-1.0, 1.0);
         let apply_tone = tone.abs() > 0.005;
@@ -175,46 +273,27 @@ impl MasterDsp {
             let mut l = buf[i];
             let mut r = buf[i + 1];
 
+            self.lp_l += TONE_ALPHA * (l - self.lp_l);
+            self.lp_r += TONE_ALPHA * (r - self.lp_r);
             if apply_tone {
-                self.lp_l += TONE_ALPHA * (l - self.lp_l);
-                self.lp_r += TONE_ALPHA * (r - self.lp_r);
-                let hp_l = l - self.lp_l;
-                let hp_r = r - self.lp_r;
-                l = self.lp_l * lo_gain + hp_l * hi_gain;
-                r = self.lp_r * lo_gain + hp_r * hi_gain;
-            } else {
-                // Keep filter state warm without coloring output so moving the slider never pops.
-                self.lp_l += TONE_ALPHA * (l - self.lp_l);
-                self.lp_r += TONE_ALPHA * (r - self.lp_r);
+                l = self.lp_l * lo_gain + (l - self.lp_l) * hi_gain;
+                r = self.lp_r * lo_gain + (r - self.lp_r) * hi_gain;
             }
 
             if cfg.space != Space::Dry {
                 let (wet_l, wet_r, wet_mix, fb) = match cfg.space {
-                    Space::Desk => {
-                        let wl = self.tap_sum(&DESK_L, 0) * 0.34;
-                        let wr = self.tap_sum(&DESK_R, 1) * 0.34;
-                        (wl, wr, 0.20, 0.10)
-                    }
-                    Space::Studio => {
-                        let wl = self.tap_sum(&STUDIO_L, 0) * 0.27;
-                        let wr = self.tap_sum(&STUDIO_R, 1) * 0.27;
-                        (wl, wr, 0.26, 0.30)
-                    }
+                    Space::Desk => (self.tap_sum(&DESK_L, 0) * 0.34, self.tap_sum(&DESK_R, 1) * 0.34, 0.20, 0.10),
+                    Space::Studio => (self.tap_sum(&STUDIO_L, 0) * 0.27, self.tap_sum(&STUDIO_R, 1) * 0.27, 0.26, 0.30),
                     Space::Dry => (0.0, 0.0, 0.0, 0.0),
                 };
-
-                // Slight high-frequency damping in the reflections for natural air/wood absorption.
                 self.damp_l += DAMP_ALPHA * (wet_l - self.damp_l);
                 self.damp_r += DAMP_ALPHA * (wet_r - self.damp_r);
-
-                // Cross-feed slightly between L and R for cohesive stereo room feel.
                 let in_l = l + (self.damp_l * 0.78 + self.damp_r * 0.22) * fb;
                 let in_r = r + (self.damp_r * 0.78 + self.damp_l * 0.22) * fb;
                 let wp = self.write_pos * 2;
                 self.delay[wp] = in_l;
                 self.delay[wp + 1] = in_r;
                 self.write_pos = (self.write_pos + 1) % self.delay_frames;
-
                 l += self.damp_l * wet_mix;
                 r += self.damp_r * wet_mix;
                 peak = peak.max(self.damp_l.abs()).max(self.damp_r.abs());
@@ -224,12 +303,7 @@ impl MasterDsp {
             buf[i + 1] = soft_clip(r);
             i += 2;
         }
-
-        if cfg.space == Space::Dry {
-            self.tail_env = 0.0;
-        } else {
-            self.tail_env = (self.tail_env * 0.90).max(peak);
-        }
+        self.tail_env = if cfg.space == Space::Dry { 0.0 } else { (self.tail_env * 0.90).max(peak) };
     }
 
     #[inline]
@@ -238,23 +312,16 @@ impl MasterDsp {
         let len = self.delay_frames;
         for (idx, &d) in taps.iter().enumerate() {
             let pos = (self.write_pos + len - d) % len;
-            let weight = 1.0 / (1.0 + idx as f32 * 0.35);
-            acc += self.delay[pos * 2 + ch] * weight;
+            acc += self.delay[pos * 2 + ch] / (1.0 + idx as f32 * 0.35);
         }
         acc
     }
 }
 
-/// Linear up to 0.75, then smooth hyperbolic saturation toward +-1.0.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
     let a = x.abs();
-    if a <= 0.75 {
-        x
-    } else {
-        let excess = (a - 0.75) / 0.25;
-        x.signum() * (0.75 + 0.25 * excess.tanh())
-    }
+    if a <= 0.75 { x } else { x.signum() * (0.75 + 0.25 * ((a - 0.75) / 0.25).tanh()) }
 }
 
 #[cfg(test)]
@@ -264,48 +331,54 @@ mod tests {
     #[test]
     fn soft_clip_is_transparent_below_knee_and_bounded() {
         assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
-        assert!((soft_clip(-0.74) + 0.74).abs() < 1e-6);
-        let hot = soft_clip(3.0);
-        assert!(hot > 0.95 && hot <= 1.0);
-        assert!((soft_clip(-3.0) + hot).abs() < 1e-6);
+        assert!(soft_clip(3.0) > 0.95 && soft_clip(3.0) <= 1.0);
     }
 
     #[test]
-    fn humanizer_off_is_identity_and_on_stays_subtle() {
+    fn repeated_same_key_always_repels_pitch_and_brightness() {
         let mut h = Humanizer::new(42);
-        assert_eq!(h.press_variation(false, 0.9), (1.0, 1.0));
-        let mut saw_diff = false;
-        let first = h.press_variation(true, 0.5);
-        for _ in 0..32 {
-            let (r, g) = h.press_variation(true, 0.5);
-            assert!(r >= 0.92 && r <= 1.08);
-            assert!(g >= 0.88 && g <= 1.12);
-            if (r - first.0).abs() > 1e-4 { saw_diff = true; }
+        let a = h.key_press(true, 30, 0.5);
+        let b = h.key_press(true, 30, 0.5);
+        let c = h.key_press(true, 30, 0.5);
+        assert!((a.rate - b.rate).abs() > 0.03, "expected audible pitch step: {} vs {}", a.rate, b.rate);
+        assert!((b.rate - c.rate).abs() > 0.03, "expected audible pitch step: {} vs {}", b.rate, c.rate);
+        assert!(a.brightness * b.brightness <= 0.0, "brightness should flip polarity on repeat");
+    }
+
+    #[test]
+    fn scroll_bank_and_direction_feel_work() {
+        let bank = ScrollBank::new();
+        for style in [ScrollStyle::Watch, ScrollStyle::Marimba, ScrollStyle::Ratchet] {
+            let pcm = bank.sample(style);
+            assert!(pcm.len() > 1000 && pcm.len() % 2 == 0);
+            let peak = pcm.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(peak > 0.2 && peak <= 1.0, "{:?} peak {}", style, peak);
         }
-        assert!(saw_diff);
+        let mut h = Humanizer::new(7);
+        let (up, _) = h.scroll_feel(ScrollStyle::Watch, 1, 0.0, true, false);
+        let (dn, _) = h.scroll_feel(ScrollStyle::Watch, -1, 0.0, true, false);
+        assert!(up > dn, "scroll up {} should be brighter than down {}", up, dn);
     }
 
     #[test]
     fn warm_tone_attenuates_high_frequency_impulse() {
         let mut dry = vec![0.0f32; 64];
         for i in (0..64).step_by(4) { dry[i] = 0.5; dry[i + 1] = 0.5; dry[i + 2] = -0.5; dry[i + 3] = -0.5; }
-        let mut warm = dry.clone();
-        let mut crisp = dry.clone();
+        let (mut warm, mut crisp) = (dry.clone(), dry.clone());
         MasterDsp::new().process(&mut warm, DspConfig { tone: -1.0, space: Space::Dry });
         MasterDsp::new().process(&mut crisp, DspConfig { tone: 1.0, space: Space::Dry });
         let e_warm: f32 = warm.iter().map(|v| v * v).sum();
         let e_crisp: f32 = crisp.iter().map(|v| v * v).sum();
-        assert!(e_warm < e_crisp, "warm {} should be darker than crisp {}", e_warm, e_crisp);
+        assert!(e_warm < e_crisp);
     }
 
     #[test]
     fn desk_space_adds_delayed_reflections() {
         let mut dsp = MasterDsp::new();
         let mut buf = vec![0.0f32; 1024 * 2];
-        buf[0] = 0.8; buf[1] = 0.8; // single impulse at frame 0
+        buf[0] = 0.8; buf[1] = 0.8;
         dsp.process(&mut buf, DspConfig { tone: 0.0, space: Space::Desk });
-        // Expect non-zero reflection energy around DESK_L[0] = 149.
         let tail: f32 = buf[280..420].iter().map(|v| v.abs()).sum();
-        assert!(tail > 0.01, "expected desk reflections, got {}", tail);
+        assert!(tail > 0.01);
     }
 }

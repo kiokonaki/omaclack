@@ -433,7 +433,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(1)
               Text { textFormat: Text.PlainText; text: "Scroll detents"; color: root.fg; font.family: root.mono; font.pixelSize: Style.font.body }
-              Text { textFormat: Text.PlainText; text: "tactile mechanical tick on wheel notches"; color: root.dimFg; font.family: root.mono; font.pixelSize: Style.font.caption }
+              Text { textFormat: Text.PlainText; text: "mouse wheel & 2-finger touchpad scroll"; color: root.dimFg; font.family: root.mono; font.pixelSize: Style.font.caption }
             }
             ToggleSwitch {
               id: scrollSw
@@ -442,7 +442,33 @@ Panel {
               foreground: root.fg
               trackHeight: 18
               checked: !!root.service && root.service.scrollEnabled
-              onToggled: if (root.service) root.service.setScrollEnabled(!root.service.scrollEnabled)
+              onToggled: {
+                if (!root.service) return
+                root.service.setScrollEnabled(!root.service.scrollEnabled)
+                if (root.service.scrollEnabled) root.service.previewScroll()
+              }
+            }
+          }
+          Row {
+            visible: root.mouseOn && !!root.service && root.service.scrollEnabled
+            spacing: Style.space(5)
+            Repeater {
+              model: [
+                { id: "watch", label: "Watch", tip: "Silky watch-crown / aperture detent with flywheel glide" },
+                { id: "marimba", label: "Marimba", tip: "Warm wooden pentatonic micro-drop" },
+                { id: "ratchet", label: "Ratchet", tip: "Precision anodized mouse-wheel tactile click" }
+              ]
+              Chip {
+                required property var modelData
+                text: modelData.label
+                tooltipText: modelData.tip
+                current: !!root.service && root.service.scrollStyle === modelData.id
+                onClicked: {
+                  if (!root.service) return
+                  root.service.setScrollStyle(modelData.id)
+                  root.service.previewScroll()
+                }
+              }
             }
           }
         }
