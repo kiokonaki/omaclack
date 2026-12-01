@@ -103,25 +103,57 @@ fn synth_marimba() -> Vec<f32> {
     out
 }
 
+/// Real mouse-wheel detent: a noise tap rings a few damped plastic modes
+/// (wheel rim, encoder leaf spring) plus a faint low housing thock. Resonated
+/// noise, not sine tones, so it reads as a physical tick instead of a beep.
 fn synth_ratchet() -> Vec<f32> {
     let sr = RATE as f32;
-    let frames = (RATE as usize * 24) / 1000;
-    let mut out = vec![0.0f32; frames * 2];
-    let mut rng = 0x2468_ace1u32;
-    let mut lp = 0.0f32;
-    let attack = (0.00045 * sr) as usize;
-    for i in 0..frames {
-        let t = i as f32 / sr;
-        let atk = if i < attack { 0.5 - 0.5 * (PI * i as f32 / attack as f32).cos() } else { 1.0 };
-        let fade = if i > frames - 80 { (frames - i) as f32 / 80.0 } else { 1.0 };
-        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-        let n_raw = (rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
-        lp += 0.35 * (n_raw - lp);
-        let pawl = (lp * 0.34 + (TAU * 1720.0 * t).sin() * 0.28) * (-t / 0.0026).exp();
-        let housing = (TAU * 360.0 * t).sin() * (-t / 0.0060).exp() * 0.44;
-        let click = (TAU * 3100.0 * t).sin() * (-t / 0.0014).exp() * 0.14;
-        out[i * 2] = (housing + pawl + click) * atk * fade * 0.80;
-        out[i * 2 + 1] = (housing * 0.96 + pawl * 1.03 + click) * atk * fade * 0.80;
+    let frames = (RATE as usize * 18) / 1000;
+    // (frequency Hz, decay seconds, weight): thock, leaf spring, rim, sparkle.
+    const MODES: [(f32, f32, f32); 4] =
+        [(210.0, 0.0032, 0.30), (1650.0, 0.0016, 0.55), (2850.0, 0.0011, 0.34), (4600.0, 0.0006, 0.14)];
+    let chan = |seed: u32, detune: f32| {
+        let mut rng = seed;
+        let excite: Vec<f32> = (0..frames).map(|i| {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            let n = (rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            let t = i as f32 / sr;
+            n * (-t / 0.00035).exp() + if i == 0 { 1.0 } else { 0.0 }
+        }).collect();
+        let mut mix = vec![0.0f32; frames];
+        for &(f, tau, w) in MODES.iter() {
+            let r = (-1.0 / (tau * sr)).exp();
+            let c = 2.0 * r * (TAU * f * detune / sr).cos();
+            let (mut y1, mut y2) = (0.0f32, 0.0f32);
+            let ring: Vec<f32> = excite.iter().map(|&x| {
+                let y = x + c * y1 - r * r * y2;
+                y2 = y1; y1 = y; y
+            }).collect();
+            let peak = ring.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-9);
+            for (m, v) in mix.iter_mut().zip(ring) { *m += v / peak * w; }
+        }
+        let peak = mix.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-9);
+        for (i, m) in mix.iter_mut().enumerate() {
+            let fade = if i > frames - 64 { (frames - i) as f32 / 64.0 } else { 1.0 };
+            *m = *m / peak * 0.5 * fade;
+        }
+        mix
+    };
+    let (l, r) = (chan(0x2468_ace1, 1.0), chan(0x9e37_79b9, 1.012));
+    l.into_iter().zip(r).flat_map(|(a, b)| [a, b]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_detent_is_short_quiet_and_finite() {
+        let s = synth_ratchet();
+        assert_eq!(s.len(), (RATE as usize * 18) / 1000 * 2);
+        let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(s.iter().all(|v| v.is_finite()) && peak <= 0.5 + 1e-6 && peak > 0.3, "peak {}", peak);
+        let tail: f32 = s[s.len() - 200..].iter().map(|v| v.abs()).sum::<f32>() / 200.0;
+        assert!(tail < 0.01, "tail {}", tail);
     }
-    out
 }

@@ -51,7 +51,7 @@ impl Controller {
             player, pack_roots, mouse_roots, pack: None, accent_pack: None, mouse_pack: None,
             stats: stats::Stats::new(),
             enabled: true, mouse_enabled: true, scroll_enabled: false,
-            scroll_style: dsp::ScrollStyle::Watch,
+            scroll_style: dsp::ScrollStyle::Ratchet,
             scroll_bank: dsp::ScrollBank::new(),
             velocity: true, humanize: true, upstroke: false, upstroke_gain: 0.30,
             dsp_cfg: dsp::DspConfig::default(),
@@ -244,7 +244,8 @@ impl Controller {
         let inst_speed = if paused { 0.0 } else { ((140.0 - dt_ms as f32) / 110.0).clamp(0.0, 1.0) };
         self.scroll_ema = if paused { 0.0 } else { self.scroll_ema * 0.65 + inst_speed * 0.35 };
         let (rate, brightness) = self.humanizer.scroll_feel(self.scroll_style, delta, self.scroll_ema, paused, self.humanize);
-        let gain = (self.mouse_volume * (0.78 - 0.14 * self.scroll_ema)).clamp(0.05, 1.0);
+        // Background texture, well under clicks: about -12 dB below the old level.
+        let gain = (self.mouse_volume * (0.30 - 0.06 * self.scroll_ema)).clamp(0.0, 1.0);
         let pan = if delta > 0 { 0.06 } else { -0.06 };
         let params = dsp::PlayParams {
             gain, pan, rate, brightness, start_offset: 0.0, max_frames: 0, highpass: false,

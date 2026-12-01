@@ -33,7 +33,7 @@ Item {
   property bool mouseEnabled: true
   property string mousePack: "logitech"
   property bool scrollEnabled: true
-  property string scrollStyle: "watch"
+  property string scrollStyle: "ratchet"
   property bool velocity: true
   property bool humanize: true
   property bool upstroke: true
@@ -205,7 +205,7 @@ Item {
   function setMouseEnabled(v) { mouseEnabled = !!v; send({ cmd: "mouse", value: mouseEnabled }); save() }
   function setScrollEnabled(v) { scrollEnabled = !!v; send({ cmd: "scroll", value: scrollEnabled }); save() }
   function setScrollStyle(st) {
-    var s = String(st || "watch").toLowerCase()
+    var s = String(st || "ratchet").toLowerCase()
     if (s !== "watch" && s !== "marimba" && s !== "ratchet") return
     scrollStyle = s; send({ cmd: "scrollstyle", value: scrollStyle }); save()
   }

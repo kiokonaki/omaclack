@@ -456,7 +456,7 @@ Panel {
               model: [
                 { id: "watch", label: "Watch", tip: "Silky watch-crown / aperture detent with flywheel glide" },
                 { id: "marimba", label: "Marimba", tip: "Warm wooden pentatonic micro-drop" },
-                { id: "ratchet", label: "Ratchet", tip: "Precision anodized mouse-wheel tactile click" }
+                { id: "ratchet", label: "Wheel", tip: "Soft real mouse-wheel detent tick" }
               ]
               Chip {
                 required property var modelData
