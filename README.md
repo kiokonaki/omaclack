@@ -11,7 +11,7 @@ disk (the packs are 1.4 MB of audio in 1,345 files, so most of that is your
 filesystem rounding each one up to a block).
 
 ```bash
-omarchy plugin add https://github.com/diogo7dias/omaclack.git --enable
+omarchy plugin add https://github.com/kiokonaki/omaclack.git --enable
 ```
 
 Bar widget with the same Nerd Font keyboard glyph style as the shell's own
@@ -31,7 +31,7 @@ right-click toggles, the wheel nudges keyboard volume. The panel is one page:
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/diogo7dias/omaclack.git --enable
+omarchy plugin add https://github.com/kiokonaki/omaclack.git --enable
 ```
 
 Manual: copy this directory to `~/.config/omarchy/plugins/io.github.diogo7dias.omaclack/`,
