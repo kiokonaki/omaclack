@@ -22,22 +22,21 @@ import subprocess
 import sys
 import time
 
-# ---------------------------------------------------------------- constants
 
 EV_KEY = 0x01
 KEY_MAX_KEYBOARD = 0x100
 BTN_MOUSE_MIN, BTN_MOUSE_MAX = 0x110, 0x117
 
-DEBOUNCE_MS = 30.0   # drops same-key retrigger from switch bounce/autorepeat, not deliberate fast typing
+DEBOUNCE_MS = 30.0
 RESCAN_S = 3.0
-MAX_CONCURRENT = 24  # cap on simultaneous pw-play processes, so a stuck key or key flood can't fork-bomb the session
+MAX_CONCURRENT = 24
 SAMPLE_EXT = (".opus", ".ogg", ".flac", ".wav")
-RELEASE_GAIN = 0.7   # mouse release samples relative to the press volume
+RELEASE_GAIN = 0.7
 STATS_WINDOW_S = 300.0
-STATS_MAX = 20000     # presses kept in the window; far above human typing, bounds a socket play flood
+STATS_MAX = 20000
 
-INPUT_EVENT = struct.Struct("llHHi")  # struct input_event: tv_sec, tv_usec, type, code, value
-EVIOCGNAME = 0x81004506  # _IOC(_IOC_READ, 'E', 0x06, 256)
+INPUT_EVENT = struct.Struct("llHHi")
+EVIOCGNAME = 0x81004506
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOUNDS_DIR = os.path.join(os.path.dirname(HERE), "sounds")
@@ -52,7 +51,6 @@ def runtime_dir():
     return os.path.join(base, "omaclack")
 
 
-# ---------------------------------------------------------------- packs
 
 def _default_file(path):
     for ext in SAMPLE_EXT:
@@ -63,7 +61,6 @@ def _default_file(path):
 
 
 def find_pack_dir(name, roots):
-    # A pack id is one directory name inside a root, never a path out of it.
     if name in ("", ".", "..") or "/" in name:
         return None
     for root in roots:
@@ -144,7 +141,6 @@ class Pack:
         return self.release.sample_for(code)
 
 
-# ---------------------------------------------------------------- playback
 
 class OneShotPlayer:
     """One pw-play per sample; gain is passed as --volume so no audio touches Python.
@@ -154,8 +150,8 @@ class OneShotPlayer:
 
     def __init__(self):
         self.muted = False
-        self.live = []          # in-flight pw-play processes
-        self.stream_ok = True   # last spawn attempt succeeded
+        self.live = []
+        self.stream_ok = True
 
     def reap(self):
         self.live = [p for p in self.live if p.poll() is None]
@@ -178,7 +174,6 @@ class OneShotPlayer:
             self.stream_ok = False
 
 
-# ---------------------------------------------------------------- key filtering
 
 class KeyFilter:
     """Drops repeats of the same key inside the debounce window. Every key
@@ -196,15 +191,14 @@ class KeyFilter:
         return True
 
 
-# ---------------------------------------------------------------- stats
 
 class Stats:
     """In-memory typing stats for the panel. Dies with the process."""
 
     def __init__(self):
-        self.times = collections.deque()      # (t, code) last 5 min; counts follow the window
+        self.times = collections.deque()
         self.counts = collections.Counter()
-        self.total = 0                        # session total, no codes
+        self.total = 0
 
     def press(self, code, now):
         self.times.append((now, code))
@@ -219,7 +213,7 @@ class Stats:
 
     def report(self, now):
         recent = [t for t, _ in self.times if t >= now - 60.0]
-        buckets = [0] * 10   # inter-key intervals in 60 ms steps, last bucket open
+        buckets = [0] * 10
         for (a, _), (b, _) in zip(self.times, list(self.times)[1:]):
             buckets[min(9, int((b - a) * 1000 // 60))] += 1
         top = sorted(self.counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
@@ -228,7 +222,6 @@ class Stats:
                 "top": top}
 
 
-# ---------------------------------------------------------------- controller
 
 class Controller:
     def __init__(self, player, pack_roots=(SOUNDS_DIR, USER_DIR), mouse_roots=(MOUSE_DIR, USER_MOUSE_DIR)):
@@ -241,10 +234,10 @@ class Controller:
         self.mouse_enabled = True
         self.enabled = True
         self.velocity = True
-        self.volume = 0.7        # keyboard
+        self.volume = 0.7
         self.mouse_volume = 0.7
         self.last_press = None
-        self.devices = {}        # name -> presses seen
+        self.devices = {}
         first = first_or_none(list_packs(self.pack_roots), "mx-blue")
         if first:
             self.load_pack(first)
@@ -284,7 +277,7 @@ class Controller:
         if not self.velocity or self.last_press is None:
             return 1.0
         dt = now - self.last_press
-        return 0.8 + 0.2 * max(0.0, min(1.0, (0.5 - dt) / 0.4))  # ramps between dt=500ms (floor) and dt=100ms (full)
+        return 0.8 + 0.2 * max(0.0, min(1.0, (0.5 - dt) / 0.4))
 
     def play(self, code, t0=None, down=True, device=None):
         if not self.enabled:
@@ -306,7 +299,6 @@ class Controller:
                 if device:
                     self.devices[device] = self.devices.get(device, 0) + 1
         else:
-            # Keys sound on press only; mouse buttons click on press and release.
             if not is_mouse:
                 return None
             volume *= RELEASE_GAIN
@@ -355,7 +347,6 @@ class Controller:
             if cmd == "status":
                 return self.status()
             if cmd == "theme":
-                # Omarchy theme-set hook: confirm audibly and let the shell react.
                 self.play(28, time.monotonic(), True)
                 return {"ok": True, "evt": "theme", "slug": str(msg.get("slug", ""))}
             if cmd == "ping":
@@ -371,12 +362,11 @@ def first_or_none(names, preferred):
     return preferred if preferred in names else (names[0] if names else None)
 
 
-# ---------------------------------------------------------------- evdev
 
 class InputReader:
     def __init__(self):
-        self.fds = {}       # fd -> path
-        self.names = {}     # fd -> device name
+        self.fds = {}
+        self.names = {}
         self.last_scan = 0.0
         self.denied = False
 
@@ -404,7 +394,6 @@ class InputReader:
                 self.denied = True
             except OSError:
                 pass
-        # Denied means no key can sound; logind may grant some devices without the group.
         self.denied = self.denied and not self.fds
 
     @staticmethod
@@ -449,9 +438,8 @@ class InputReader:
             pass
 
 
-# ---------------------------------------------------------------- server
 
-MAX_LINE = 65536  # longest accepted message; a peer that exceeds it is dropped
+MAX_LINE = 65536
 
 
 class LineChannel:
@@ -518,26 +506,17 @@ class CtlServer:
         d = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(d, mode=0o700, exist_ok=True)
         st = os.stat(d)
-        # Refuse a directory owned by someone else: XDG_RUNTIME_DIR falls back to
-        # /tmp/omaclack when unset, which is shared and could be pre-created by
-        # another user to intercept the socket.
         if st.st_uid != os.getuid():
             sys.stderr.write("omaclackd: socket directory is not owned by this user\n")
             sys.exit(1)
-        # Only chmod the dedicated runtime dir. Never 0700 $HOME because someone
-        # passed --socket=~/ctl.sock.
         if os.path.basename(d) == "omaclack":
             os.chmod(d, 0o700)
         self.lockfd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            # Non-blocking exclusive lock: a second daemon on the same socket path
-            # exits immediately (2) instead of racing the first for the bind below.
             fcntl.flock(self.lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             sys.exit(2)
         try:
-            # Holding the lock makes this safe: any ctl.sock here is stale, left
-            # by a daemon that did not clean up on exit (e.g. killed).
             os.unlink(self.path)
         except FileNotFoundError:
             pass
@@ -592,7 +571,6 @@ class CtlServer:
             pass
 
 
-# ---------------------------------------------------------------- main loop
 
 def main(argv):
     """Wire up the controller, input scanner and both IPC channels, then run
@@ -619,22 +597,13 @@ def main(argv):
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGHUP, on_signal)
 
-    # Scan once before hello so `denied` reflects /dev/input access, not the
-    # default False from before any open has been attempted.
     inputs.scan(time.monotonic())
 
-    # When stdin is a pipe (spawned by omarchy-shell) it doubles as the control
-    # channel: JSON lines in on stdin, replies and events out on stdout. EOF on
-    # stdin means the shell is gone, so we exit with it.
     pipe = None
     try:
         import stat as _stat
         if _stat.S_ISFIFO(os.fstat(0).st_mode):
-            # dup(1) so the pipe keeps its own fd to stdout, independent of
-            # sys.stdout below.
             pipe = LineChannel(0, os.dup(1))
-            # fd 1 carries the JSON protocol now; redirect sys.stdout so an
-            # accidental print() from anywhere can't corrupt the line stream.
             sys.stdout = sys.stderr
             pipe.send({"evt": "hello", **ctl.status(), "denied": inputs.denied})
     except OSError:
@@ -696,10 +665,6 @@ def main(argv):
                         continue
                     lat = ctl.play(code, now, down, name if down else None)
                     if lat is not None and down:
-                        # Latency only, no keycode: the shell should learn that
-                        # typing happened, not what was typed. Sent on the parent
-                        # pipe only, never the control socket, which is not a
-                        # keystream and could be opened by another local process.
                         emit_pipe({"evt": "key", "latency_ms": lat})
 
     server.close()

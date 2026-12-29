@@ -35,9 +35,7 @@ KBSIM = "https://github.com/tplai/kbsim"
 TYPETONE = "https://github.com/phuclh/omarchy-typetone"
 BUCKLESPRING = "https://github.com/zevv/bucklespring"
 
-# ------------------------------------------------------------------ pack lists
 
-# MechvibesDX "single" packs: one sprite, per-key press timings.
 DX_PACKS = [
     ("cherrymx-black-abs", "mx-black", "Cherry MX Black"),
     ("cherrymx-blue-abs", "mx-blue", "Cherry MX Blue"),
@@ -50,19 +48,15 @@ DX_PACKS = [
     ("cherrymx-blue-pbt", "mx-blue-pbt", "Cherry MX Blue PBT"),
     ("cherrymx-brown-pbt", "mx-brown-pbt", "Cherry MX Brown PBT"),
 ]
-# Old Mechvibes sprites: only the one MechvibesDX dropped.
 MV_PACKS = [
     ("cherrymx-red-pbt", "mx-red-pbt", "Cherry MX Red PBT"),
 ]
-# Old Mechvibes folder-of-wavs packs: letters recorded one by one.
 MV_MULTI_PACKS = [
     ("nk-cream", "nk-cream", "NovelKeys Cream"),
 ]
-# bucklespring: every key of an IBM Model M recorded on its own, named by Linux keycode.
 BS_PACKS = [
     ("model-m", "IBM Model M"),
 ]
-# Switch family, shown as the pack's group in the panel.
 KIND = {
     "mx-blue": "clicky", "mx-blue-pbt": "clicky", "eg-purple": "clicky",
     "mx-brown": "tactile", "mx-brown-pbt": "tactile", "topre": "tactile",
@@ -70,24 +64,17 @@ KIND = {
     "eg-oreo": "linear", "nk-cream": "linear",
     "model-m": "buckling spring",
 }
-ONLY = set()   # pack ids named on the command line; empty = all
-# kbsim: five row samples per pack, so every key on a row sounds identical.
-# None shipped any more; the builder stays for anyone who wants them back.
+ONLY = set()
 KB_PACKS = []
-# Typetone mouse renders: press at ~0-20 ms, release ~100 ms later, then a
-# second click we drop. `split` is where press ends and release begins.
 TT_MOUSE = [
     ("logitech", "logitech", "Logitech", "OwlStorm, Freesound 320146 (CC0) via Typetone", 0.075, 0.150),
     ("razer", "razer", "Razer", "Katsuhira, Freesound 555394 (CC0) via Typetone", 0.075, 0.160),
     ("crisp", "crisp", "Crisp", "Six Ways, Freesound 223445 (CC0) via Typetone", 0.060, 0.135),
     ("soft", "soft", "Soft", "Breviceps, Freesound 447938 (CC0) via Typetone", 0.075, 0.175),
 ]
-# MechvibesDX mouse packs: none shipped (they are effects, not mouse clicks).
 DX_MOUSE = []
 
-# ------------------------------------------------------------------ key maps
 
-# Browser KeyboardEvent.code names (MechvibesDX) -> Linux KEY_* codes.
 DX_CODES = {
     "Escape": 1, "Digit1": 2, "Digit2": 3, "Digit3": 4, "Digit4": 5, "Digit5": 6, "Digit6": 7,
     "Digit7": 8, "Digit8": 9, "Digit9": 10, "Digit0": 11, "Minus": 12, "Equal": 13, "Backspace": 14,
@@ -107,8 +94,6 @@ DX_CODES = {
     "ArrowDown": 108, "PageDown": 109, "Insert": 110, "Delete": 111, "Pause": 119,
     "MetaLeft": 125, "MetaRight": 126, "ContextMenu": 127,
 }
-# iohook raw codes (old Mechvibes): < 0x100 equal Linux; extended scan codes
-# appear as 0xE00|sc or 0xE000|sc.
 EXT = {0x1C: 96, 0x1D: 97, 0x35: 98, 0x37: 99, 0x38: 100, 0x47: 102, 0x48: 103,
        0x49: 104, 0x4B: 105, 0x4D: 106, 0x4F: 107, 0x50: 108, 0x51: 109,
        0x52: 110, 0x53: 111, 0x5B: 125, 0x5C: 126, 0x5D: 127}
@@ -126,12 +111,11 @@ def iohook_code(raw):
     return None
 
 
-# Rows of a standard board, for kbsim's five generic samples and for panning.
 ROWS = {
-    0: [1] + list(range(59, 69)) + [87, 88, 99, 70, 119],           # esc, F1-F12, prtsc, scroll, pause
-    1: list(range(2, 15)) + [41],                                     # ` 1..= backspace
-    2: [15] + list(range(16, 28)) + [43],                             # tab q..] backslash
-    3: [58] + list(range(30, 41)) + [28],                             # caps a..' enter
+    0: [1] + list(range(59, 69)) + [87, 88, 99, 70, 119],
+    1: list(range(2, 15)) + [41],
+    2: [15] + list(range(16, 28)) + [43],
+    3: [58] + list(range(30, 41)) + [28],
     4: [42] + list(range(44, 54)) + [54, 29, 125, 56, 57, 100, 126, 127, 97],
 }
 SPECIAL = {14: "backspace", 28: "enter", 57: "space"}
@@ -152,13 +136,12 @@ def key_pan(code):
             i = row.index(code)
             return (i / max(1, len(row) - 1)) * 2 - 1
     if 71 <= code <= 83 or code in (55, 69, 74, 78, 96, 98):
-        return 0.9                                   # numpad
+        return 0.9
     if code in (99, 70, 119, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111):
-        return 0.7                                   # nav cluster
+        return 0.7
     return 0.0
 
 
-# ------------------------------------------------------------------ encoding
 
 _sf = ctypes.CDLL("libsndfile.so.1")
 _sf.sf_open.restype = ctypes.c_void_p
@@ -212,7 +195,7 @@ def wanted(pid):
     return not ONLY or pid in ONLY
 
 
-PAN_DEPTH = 0.35   # 0 = mono, 1 = hard pan
+PAN_DEPTH = 0.35
 
 
 def encode(src, dst, start=None, dur=None, gain_db=0.0, pan=None, extra_filters=""):
@@ -283,7 +266,6 @@ def clear_pack(rel, release=False):
         shutil.rmtree(up)
 
 
-# ------------------------------------------------------------------ builders
 
 def build_dx(root):
     for folder, pid, name in DX_PACKS:
@@ -366,7 +348,6 @@ def build_kbsim(root):
         out = os.path.join(OUT, pid)
         gain = min(peak_gain(os.path.join(press, "GENERIC_R%d.mp3" % r)) for r in range(5))
         keys = {}
-        # One unpanned file per row; the mixer pans by key at playback (`pan: true`).
         for r, codes in ROWS.items():
             encode(os.path.join(press, "GENERIC_R%d.mp3" % r), os.path.join(out, "row%d.opus" % r),
                    0.0, 0.25, gain, None)

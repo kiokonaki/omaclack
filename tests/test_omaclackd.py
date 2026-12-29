@@ -15,8 +15,6 @@ DAEMON = os.path.join(ROOT, "bin", "omaclackd.py")
 if not os.path.exists(DAEMON):
     DAEMON = os.path.join(ROOT, "bin", "omaclackd")
 SOUNDS = os.path.join(ROOT, "sounds")
-# Process-level tests run against this command; default is the Python daemon,
-# OMACLACKD_BIN=bin/omaclackd-x86_64 runs them against the Rust build instead.
 DAEMON_CMD = [os.environ["OMACLACKD_BIN"]] if os.environ.get("OMACLACKD_BIN") else [sys.executable, DAEMON]
 
 
@@ -70,7 +68,7 @@ class OneShotPlayerTest(unittest.TestCase):
         self.player.live = [Live(None)] * D.MAX_CONCURRENT
         self.player.play("/x/1.opus", 1.0)
         self.assertEqual(self.sent, [])
-        self.player.live = [Live(0)] * D.MAX_CONCURRENT     # all exited
+        self.player.live = [Live(0)] * D.MAX_CONCURRENT
         self.player.play("/x/1.opus", 1.0)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.player.live, [])
@@ -81,12 +79,12 @@ class KeyFilterTest(unittest.TestCase):
         k = D.KeyFilter(debounce_ms=30)
         self.assertTrue(k.on_press(30, 0))
         self.assertFalse(k.on_press(30, 10))
-        self.assertTrue(k.on_press(31, 11))      # other key unaffected
+        self.assertTrue(k.on_press(31, 11))
         self.assertTrue(k.on_press(30, 31))
 
     def test_modifiers_sound_on_their_own(self):
         k = D.KeyFilter()
-        for code in (42, 54, 58, 100, 125):     # shifts, caps lock, altgr, super
+        for code in (42, 54, 58, 100, 125):
             self.assertTrue(k.on_press(code, 0), code)
 
 
@@ -109,10 +107,10 @@ class PackTest(unittest.TestCase):
 
     def test_lookup_order_and_fallbacks(self):
         p = D.Pack("p", self.roots)
-        self.assertTrue(p.sample_for(30).endswith("/30.opus"))       # explicit file wins over keys map
-        self.assertTrue(p.sample_for(31).endswith("/row1.opus"))     # keys map
-        self.assertTrue(p.sample_for(99).endswith("/default.opus"))  # mapped file missing
-        self.assertTrue(p.sample_for(272).endswith("/default.opus")) # mouse
+        self.assertTrue(p.sample_for(30).endswith("/30.opus"))
+        self.assertTrue(p.sample_for(31).endswith("/row1.opus"))
+        self.assertTrue(p.sample_for(99).endswith("/default.opus"))
+        self.assertTrue(p.sample_for(272).endswith("/default.opus"))
         self.assertTrue(p.sample_for(30, down=False).endswith("/up/30.opus"))
         self.assertTrue(p.sample_for(31, down=False).endswith("/up/default.opus"))
         self.assertEqual(D.list_packs(self.roots), ["mine", "p"])
@@ -205,7 +203,6 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue(self.ctl.handle({"cmd": "play", "key": 272, "down": False})["ok"])
         self.assertTrue(self.player.played[0].endswith("/mouse/logitech/up/left.opus"))
         self.assertAlmostEqual(self.player.volumes[0], 0.7 * D.RELEASE_GAIN)
-        # A user keyboard pack that still ships up/ stays press only.
         self.ctl.pack.release = self.ctl.mouse_pack.release
         self.assertFalse(self.ctl.handle({"cmd": "play", "key": 30, "down": False})["ok"])
         self.assertEqual(len(self.player.played), 1)
@@ -213,10 +210,10 @@ class ControllerTest(unittest.TestCase):
     def test_velocity_gain(self):
         self.ctl.velocity = True
         self.ctl.handle({"cmd": "volume", "value": 100})
-        self.ctl.play(30, 10.0)            # first key: no history, full volume
-        self.ctl.play(31, 10.05)           # 50 ms later: full
-        self.ctl.play(32, 11.0)            # 950 ms later: relaxed
-        self.ctl.play(33, 11.3)            # 300 ms: in between
+        self.ctl.play(30, 10.0)
+        self.ctl.play(31, 10.05)
+        self.ctl.play(32, 11.0)
+        self.ctl.play(33, 11.3)
         v = [round(x, 2) for x in self.player.volumes]
         self.assertEqual(v[:3], [1.0, 1.0, 0.8])
         self.assertTrue(0.8 < v[3] < 1.0)
@@ -338,9 +335,9 @@ class SocketRoundTripTest(unittest.TestCase):
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.connect(sock)
             c.settimeout(3)
-            c.recv(4096)  # hello
+            c.recv(4096)
             try:
-                for _ in range(64):  # 4 MiB, no newline
+                for _ in range(64):
                     c.sendall(b"x" * 65536)
                 closed = c.recv(1) == b""
             except (BrokenPipeError, ConnectionResetError):
@@ -351,7 +348,7 @@ class SocketRoundTripTest(unittest.TestCase):
             c.connect(sock)
             c.settimeout(2)
             f = c.makefile("rwb", buffering=0)
-            f.readline()  # hello
+            f.readline()
             f.write(b'{"cmd":"ping","t":1}\n')
             self.assertTrue(json.loads(f.readline())["ok"])
         finally:
@@ -372,7 +369,7 @@ class SocketRoundTripTest(unittest.TestCase):
             stalled.setblocking(False)
             ping = b'{"cmd":"ping","t":1}\n' * 4096
             deadline = time.time() + 2
-            while time.time() < deadline:  # flood requests, never read a reply
+            while time.time() < deadline:
                 try:
                     stalled.send(ping)
                 except BlockingIOError:
@@ -383,7 +380,7 @@ class SocketRoundTripTest(unittest.TestCase):
             c.connect(sock)
             c.settimeout(3)
             f = c.makefile("rwb", buffering=0)
-            f.readline()  # hello
+            f.readline()
             f.write(b'{"cmd":"ping","t":2}\n')
             self.assertEqual(json.loads(f.readline())["pong"], 2)
             stalled.close()
@@ -404,12 +401,12 @@ class SocketRoundTripTest(unittest.TestCase):
             c.connect(sock)
             c.settimeout(2)
             f = c.makefile("rwb", buffering=0)
-            f.readline()  # hello
+            f.readline()
             for line in ('[1]', '5', 'null', '"x"', '{"cmd":"play","key":1e999}', '{"cmd":"play","key":[]}',
                          '{"cmd":"volume","value":null}', '{"cmd":"volume","value":1e999}',
                          '{"cmd":"load","pack":["a"]}', '{"cmd":"load","pack":"/tmp"}'):
                 f.write((line + "\n").encode())
-                r = json.loads(f.readline())  # any reply at all: the daemon survived
+                r = json.loads(f.readline())
                 if '"load"' in line:
                     self.assertFalse(r["ok"], line)
             f.write(b'{"cmd":"ping","t":1}\n')
@@ -555,19 +552,19 @@ class InputReaderTest(unittest.TestCase):
         r.fds[rd] = "fake"
         ev = D.INPUT_EVENT
         os.write(wr, b"".join([
-            ev.pack(0, 0, D.EV_KEY, 30, 1),     # a down
-            ev.pack(0, 0, D.EV_KEY, 30, 0),     # a up (ignored)
-            ev.pack(0, 0, D.EV_KEY, 30, 2),     # autorepeat (ignored)
-            ev.pack(0, 0, 0x02, 0, 5),          # EV_REL mouse move (ignored)
-            ev.pack(0, 0, D.EV_KEY, 0x110, 1),  # BTN_LEFT down
-            ev.pack(0, 0, D.EV_KEY, 0x160, 1),  # BTN_JOYSTICK-ish (ignored)
-            ev.pack(0, 0, 0x00, 0, 0),          # SYN_REPORT
+            ev.pack(0, 0, D.EV_KEY, 30, 1),
+            ev.pack(0, 0, D.EV_KEY, 30, 0),
+            ev.pack(0, 0, D.EV_KEY, 30, 2),
+            ev.pack(0, 0, 0x02, 0, 5),
+            ev.pack(0, 0, D.EV_KEY, 0x110, 1),
+            ev.pack(0, 0, D.EV_KEY, 0x160, 1),
+            ev.pack(0, 0, 0x00, 0, 0),
         ]))
         self.assertEqual(list(r.read_presses(rd)), [30, 0x110])
         os.write(wr, ev.pack(0, 0, D.EV_KEY, 30, 1) + ev.pack(0, 0, D.EV_KEY, 30, 0))
         self.assertEqual(list(r.read_events(rd)), [(30, True), (30, False)])
         os.close(wr)
-        self.assertEqual(list(r.read_presses(rd)), [])   # EOF closes fd
+        self.assertEqual(list(r.read_presses(rd)), [])
         self.assertNotIn(rd, r.fds)
 
 
