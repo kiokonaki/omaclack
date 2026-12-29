@@ -31,9 +31,6 @@ N_COLD, COLD_GAP = 5, 4.0
 def cpu_ms(pid):
     """utime + stime from /proc/pid/stat, in ms."""
     with open("/proc/%d/stat" % pid) as f:
-        # Split after the last ')' because comm (field 2) can itself contain
-        # spaces or parens; fields 14/15 (utime/stime) are then indices 11/12
-        # of what follows.
         parts = f.read().rsplit(")", 1)[1].split()
     return (int(parts[11]) + int(parts[12])) * 1000.0 / os.sysconf("SC_CLK_TCK")
 
@@ -70,8 +67,6 @@ def main(argv):
     default sink and unloads the null sink in `finally` either way."""
     label, cmd = argv[1], argv[2:]
     sink = "omabench"
-    # A private null sink means the daemon's playback never reaches real
-    # speakers and can be captured deterministically for onset timing.
     subprocess.run(["pactl", "load-module", "module-null-sink", "sink_name=" + sink], capture_output=True)
     default_sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True).stdout.strip()
     subprocess.run(["pactl", "set-default-sink", sink], capture_output=True)
@@ -101,17 +96,14 @@ def main(argv):
         res["cmd_ms_p50"], res["cmd_ms_p95"] = pct(lat, 0.5), pct(lat, 0.95)
         time.sleep(1.0)
 
-        # Onset: record the null sink monitor, fire plays at known times, find bursts.
         rec = subprocess.Popen(["parecord", "--raw", "--format=s16le", "--rate=48000", "--channels=1",
                                 "--latency-msec=10", "-d", sink + ".monitor"], stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
         import fcntl
-        # Non-blocking so pump() can be polled from the timing loop below
-        # instead of stalling it waiting on parecord.
         fl = fcntl.fcntl(rec.stdout, fcntl.F_GETFL)
         fcntl.fcntl(rec.stdout, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         buf = bytearray()
-        epoch = [None]   # wall-clock time of sample 0, anchored on the first chunk
+        epoch = [None]
 
         def pump():
             try:
@@ -120,9 +112,6 @@ def main(argv):
                     if not chunk:
                         break
                     if epoch[0] is None:
-                        # Back-date to when sample 0 was captured: the chunk just
-                        # read already contains len(chunk)/2 s16 mono samples at
-                        # 48kHz recorded before this instant.
                         epoch[0] = time.monotonic() - len(chunk) / 2 / 48000.0
                     buf.extend(chunk)
             except (BlockingIOError, TypeError):
@@ -136,7 +125,6 @@ def main(argv):
         for i in range(N_ONSET + N_COLD):
             pump()
             if i >= N_ONSET:
-                # Cold: let the daemon go idle first (in-process backend suspends its stream).
                 t_end = time.monotonic() + COLD_GAP
                 while time.monotonic() < t_end:
                     pump()
@@ -149,22 +137,20 @@ def main(argv):
         rec.terminate()
         n = len(buf) // 2
         samples = struct.unpack("<%dh" % n, bytes(buf[:n * 2]))
-        onsets, i, thr = [], 0, 1500  # thr: well above silence/noise floor, well below a full-scale sample
+        onsets, i, thr = [], 0, 1500
         while i < n:
             if abs(samples[i]) > thr:
                 onsets.append(epoch[0] + i / 48000.0)
-                i += int(0.15 * 48000)  # skip the rest of this click's decay so it isn't counted twice
+                i += int(0.15 * 48000)
             else:
                 i += 1
         res["onset_found"] = len(onsets)
         if len(onsets) >= N_ONSET + N_COLD:
             d = [(o - m) * 1000 for o, m in zip(onsets[:N_ONSET], marks[:N_ONSET])]
-            # Absolute: command sent -> first sample on the sink monitor, including the
-            # capture path (identical for every backend, so differences are real).
             res["onset_ms_p50"], res["onset_ms_p95"] = pct(d, 0.5), pct(d, 0.95)
             res["onset_jitter_ms"] = round(pct(d, 0.95) - min(d), 2)
             cold = [(o - m) * 1000 for o, m in zip(onsets[N_ONSET:N_ONSET + N_COLD], marks[N_ONSET:])]
-            res["onset_cold_ms_p50"] = pct(cold, 0.5)   # first key after 4 s of silence
+            res["onset_cold_ms_p50"] = pct(cold, 0.5)
         rpc(p, {"cmd": "quit"})
         p.wait(3)
     finally:
